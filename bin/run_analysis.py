@@ -405,13 +405,34 @@ CONDOR_LOG_DIR_TEMPLATE = "/uscmst1b_scratch/lpc1/3DayLifetime/{user}/dask-logs"
 # request_memory, a hard limit on the worker node, and the Dask worker's limit, whose pause
 # (80 %) and restart (95 %) thresholds must stay above the worker's peak. Nominal workers
 # peaked at 2.4-2.9 GB with 100k-event chunks (processing and merging), and the last merges
-# of a composite with every signal point hold its whole output (about 1.2 GB): with 4 GB
+# of a run hold its whole output (1.2 GB for a composite with 137 signal points): with 4 GB
 # those merges killed four workers in a row and ended the run. With --systs the workers
 # peaked at 3.9 GB. A 10 GB job waited minutes longer for a slot than a 2-4 GB one.
+# Composites are processed in batches whose merges fit this memory (below).
 CONDOR_WORKER_MEMORY = "6GB"
 CONDOR_WORKER_MEMORY_SYSTS = "8GB"
 CONDOR_CHUNKSIZE = 100_000
 LOCAL_CHUNKSIZE = 250_000
+
+# Batches of a composite run on Condor (measured 2026-12-08, docs/condor.md). Every dataset
+# keeps its own histograms until its file is written, and the reduction tree builds a run's
+# whole output on one worker. A merge peaks at about 2.6 times the pickled size of its result
+# (each input is unpacked and copied in, the result is packed again, and the freed copies stay
+# in the process), on top of the 1.5 to 2 GB a worker holds after processing. Every 2024 signal
+# point in one run is 2626 datasets of 3.3 to 4.1 MB, 8.5 GB or more, whose last merge needs
+# 25 GB or more.
+# So a composite is processed in batches of whole output files, each written before the next
+# starts. The first batch of each kind of dataset (data, backgrounds, signal) holds at most
+# CONDOR_FIRST_BATCH_DATASETS, which every era's data and bkg composites fit in. The largest
+# dataset output measured so far sizes the following batches: their merge stays at
+# CONDOR_BATCH_MARGIN of what a worker can take, and their result below CONDOR_BATCH_RESULT_MAX,
+# which the submitting process unpacks on the login node.
+CONDOR_FIRST_BATCH_DATASETS = 50
+CONDOR_MERGE_PEAK = 2.6            # peak memory of a merge / pickled size of its result
+CONDOR_WORKER_HELD = "2GB"         # what a worker holds after processing
+CONDOR_WORKER_RESTART = 0.95       # Dask restarts a worker at this fraction of its memory
+CONDOR_BATCH_MARGIN = 0.5
+CONDOR_BATCH_RESULT_MAX = "1GB"
 
 # The packages a Condor worker imports. A worker runs the coffea image with the shipped
 # virtual environment (.env) in front of it, and nothing else: a package this process
@@ -957,6 +978,123 @@ def _run_local_composite(args, era, *, client, sample_to_group):
     return failed
 
 
+def composite_groups(fileset, sample_to_group):
+    """The output files of a composite run as (group, kind, [datasets]), one kind after the other.
+
+    A group is one output file (``sample_to_group``); its datasets stay together because one call
+    writes the file. The kind (data, mc or signal) is what a dataset's output size depends on.
+    """
+    groups = {}
+    for dataset, info in fileset.items():
+        md = info.get("metadata", {})
+        group = sample_to_group.get(md.get("sample", dataset), "Unknown")
+        kind = "signal" if md.get("physics_group") == "Signal" else md.get("datatype", "mc")
+        groups.setdefault((kind, group), []).append(dataset)
+    kinds = list(dict.fromkeys(kind for kind, _ in groups))
+    return [(group, kind, datasets) for first in kinds
+            for (kind, group), datasets in groups.items() if kind == first]
+
+
+def next_batch(groups, max_datasets):
+    """The leading groups of one kind that hold at most ``max_datasets`` datasets together; a group
+    larger than that is a batch of its own."""
+    kind = groups[0][1]
+    batch, n_datasets = [], 0
+    for group in groups:
+        if group[1] != kind or (batch and n_datasets + len(group[2]) > max_datasets):
+            break
+        batch.append(group)
+        n_datasets += len(group[2])
+    return batch
+
+
+def condor_batch_datasets(dataset_bytes, worker_memory_bytes):
+    """Datasets per batch whose merge fits a worker of this memory, from the pickled size of the
+    largest dataset output seen so far (the constants are next to CONDOR_FIRST_BATCH_DATASETS)."""
+    from dask.utils import parse_bytes
+
+    usable = CONDOR_WORKER_RESTART * worker_memory_bytes - parse_bytes(CONDOR_WORKER_HELD)
+    result = min(CONDOR_BATCH_MARGIN * usable / CONDOR_MERGE_PEAK, parse_bytes(CONDOR_BATCH_RESULT_MAX))
+    return max(1, int(result // max(dataset_bytes, 1)))
+
+
+def _worker_memory_bytes(client, requested):
+    """The memory limit of the cluster's workers: the smallest among those the scheduler reports,
+    or ``requested`` (the run's --worker-memory) when it reports none."""
+    from dask.utils import parse_bytes
+
+    try:
+        limits = [worker.get("memory_limit") for worker in client.scheduler_info()["workers"].values()]
+    except Exception:
+        limits = []
+    limits = [limit for limit in limits if limit]
+    return min(limits) if limits else parse_bytes(requested)
+
+
+def _batch_runs(batch, fileset):
+    """The (sample, mass point or None) runs of a batch's output files, as
+    ``composite_failure_line`` names them (a split group counts as its sample)."""
+    runs = []
+    for group, _, datasets in batch:
+        if group.startswith("Signal:"):
+            run = ("Signal", group.split(":", 1)[1])
+        else:
+            run = (fileset[datasets[0]].get("metadata", {}).get("physics_group", group), None)
+        if run not in runs:
+            runs.append(run)
+    return runs
+
+
+def _run_condor_composite(args, fileset, *, client, sample_to_group):
+    """Process a composite mode on Condor in batches of whole output files, each saved before the
+    next starts, so that no merge on a worker holds more than a batch (CONDOR_FIRST_BATCH_DATASETS).
+
+    A failed batch does not stop the others. Returns the failed (sample, mass point or None)
+    runs; the caller reports them.
+    """
+    import pickle
+
+    from wrcoffea.save_hists import save_histograms_by_group
+
+    groups = composite_groups(fileset, sample_to_group)
+    worker_memory = _worker_memory_bytes(client, args.worker_memory)
+    logging.info("Composite '%s' on Condor: %d dataset(s) for %d output file(s), in batches sized for "
+                 "%.1f GB workers.", args.sample, len(fileset), len(groups), worker_memory / 1e9)
+    largest = {}   # kind -> pickled size of the largest dataset output so far
+    failed = []
+    number = done = 0
+    while groups:
+        kind = groups[0][1]
+        limit = (condor_batch_datasets(largest[kind], worker_memory) if kind in largest
+                 else CONDOR_FIRST_BATCH_DATASETS)
+        batch = next_batch(groups, limit)
+        groups = groups[len(batch):]
+        datasets = [dataset for _, _, members in batch for dataset in members]
+        number += 1
+        logging.info("=== Batch %d (%s): %d dataset(s) for %d output file(s); %d of %d datasets done ===",
+                     number, kind, len(datasets), len(batch), done, len(fileset))
+        try:
+            hists = _process_fileset(args, {dataset: fileset[dataset] for dataset in datasets},
+                                     client=client, condor=True)
+            size = max((len(pickle.dumps(out, protocol=pickle.HIGHEST_PROTOCOL)) for out in hists.values()),
+                       default=0)
+            if size:
+                largest[kind] = max(largest.get(kind, 0), size)
+            if args.unskimmed:
+                hists = normalize_by_sumw(hists)
+            if not args.debug:
+                save_histograms_by_group(hists, args, sample_to_group)
+            del hists
+            logging.info("=== Batch %d saved; largest %s dataset output so far %.2f MB ===",
+                         number, kind, largest.get(kind, 0) / 1e6)
+        except Exception:
+            _dump_dask_diagnostics(client, label=f"run_analysis_{args.era}_{args.sample}_condor")
+            logging.exception("Batch %d failed. Continuing...", number)
+            failed.extend(run for run in _batch_runs(batch, fileset) if run not in failed)
+        done += len(datasets)
+    return failed
+
+
 def composite_failure_line(composite_mode, failed):
     """The last log line of a composite run that lost samples or signal points: what failed and what
     reruns it (``--signal-points`` for the points, single-sample runs for the samples)."""
@@ -1218,31 +1356,31 @@ if __name__ == "__main__":
             cluster_context = _condor_cluster(n_workers=n_workers, wait_timeout_s=args.worker_wait_timeout,
                                               memory=args.worker_memory)
         with cluster_context as client:
-            try:
-                hists = _process_fileset(args, fileset, client=client, condor=True)
+            if is_composite:
+                failed_runs = _run_condor_composite(args, fileset, client=client, sample_to_group=sample_to_group)
+            else:
+                try:
+                    hists = _process_fileset(args, fileset, client=client, condor=True)
 
-                if args.unskimmed:
-                    hists = normalize_by_sumw(hists)
+                    if args.unskimmed:
+                        hists = normalize_by_sumw(hists)
 
-                if not args.debug:
-                    if is_composite:
-                        from wrcoffea.save_hists import save_histograms_by_group
-                        save_histograms_by_group(hists, args, sample_to_group)
-                    else:
+                    if not args.debug:
                         from wrcoffea.save_hists import save_histograms
                         save_histograms(hists, args)
+                except Exception:
+                    _dump_dask_diagnostics(
+                        client,
+                        label=f"run_analysis_{args.era}_{args.sample}_condor",
+                    )
+                    logging.exception("Condor processing failed.")
+                    raise
 
-                if args.scheduler:
-                    logging.info("All output saved. The shared cluster keeps its workers.")
-                else:
-                    logging.info("All output saved. Shutting down cluster (safe to Ctrl+C)...")
-            except Exception:
-                _dump_dask_diagnostics(
-                    client,
-                    label=f"run_analysis_{args.era}_{args.sample}_condor",
-                )
-                logging.exception("Condor processing failed.")
-                raise
+            saved = "The batches that ran are saved." if failed_runs else "All output saved."
+            if args.scheduler:
+                logging.info("%s The shared cluster keeps its workers.", saved)
+            else:
+                logging.info("%s Shutting down cluster (safe to Ctrl+C)...", saved)
     else:
         n_workers = args.max_workers or 3
         with _local_cluster(n_workers=n_workers, threads_per_worker=args.threads_per_worker or 1) as client:

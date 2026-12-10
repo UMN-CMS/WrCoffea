@@ -71,7 +71,7 @@ python bin/run_analysis.py RunIII2024Summer24 all --condor --systs lumi pileup s
   `--signal-points grid` the 9-point grid (lowest, median and highest N at m_WR = 2, 4, 6 TeV),
   `--mwr-range MIN MAX` a range of m(W_R).
 - One composite run is faster than the same samples run one by one: every run pays the wait for
-  its first workers and the slow end.
+  its first workers and the slow end. Its files appear batch by batch ([Settings](#settings)).
 - Systematics apply to MC only. The XRootD read timeout per chunk is 60 s under `--condor`; runs
   with `--systs` have failed with "Operation expired" at that value, so raise `--xrootd-timeout` to
   120 to 300 s.
@@ -116,13 +116,22 @@ The constants are at the top of `bin/run_analysis.py`.
 | `--max-workers` | 50 single sample, 200 composite, 500 unskimmed composite | the pool, not this number, sets how fast workers come |
 | `--worker-wait-timeout` | 3600 s | the wait for the first worker in a busy pool; jobs that end or are held before a worker connected stop the run at once |
 
-- Chunk outputs are merged in a tree on the workers, ten at a time. A composite's merged result
-  holds every dataset's histograms, about 4 MB per dataset nominal, 1.2 GB for
-  `all` with every signal point; the last merges build it on one worker on top of the 1.5 to 2 GB a
-  worker keeps after processing.
+- Chunk outputs are merged in a tree on the workers, ten at a time, and the last merges build the
+  whole result on one worker. Every dataset keeps its own histograms until its file is written
+  (3.3 to 4.1 MB for a nominal signal dataset), and a merge peaks at about 2.6 times the size of
+  its result, on top of the 1.5 to 2 GB a worker keeps after processing.
+- A composite is processed in batches of whole output files, each written before the next starts,
+  so that no merge exceeds a worker. `data` and `bkg` are one batch each. Signal starts with 25
+  points; the largest dataset output measured so far sizes the next batches (about 90 to 110
+  points with 6 GB workers, 120 to 150 with 8 GB or more). With `--systs` or more histograms the
+  batches shrink by themselves. The constants are next to `CONDOR_FIRST_BATCH_DATASETS`.
+- A failed batch does not stop the others. The run then exits 1 with a last line naming the
+  samples and the `--signal-points` to rerun.
+- Every 2024 signal point in one batch would be 2626 datasets, 8.5 GB or more, and its last merge
+  would need 25 GB or more: it killed 6 GB and 16 GB workers.
 - Dask pauses a worker at 80 % of `--worker-memory` and restarts it at 95 %. A paused worker keeps
   its queued chunk; a restarted one loses its merged results, which are recomputed; a merge whose
-  worker dies four times ends the run (`KilledWorker`). Both happened with 4 GB workers.
+  worker dies four times fails its batch (`KilledWorker`). Both happened with 4 GB workers.
 - Peak worker memory with 100000-event chunks: 1.6 to 2.9 GB nominal, 2.8 to 3.9 GB with every 2024
   systematic; 250000-event chunks up to 3.5 GB nominal. With systematics `--chunksize 50000` halves
   the peak (2.1 GB), so 6 GB workers do if 8 GB jobs wait long for slots.
@@ -140,7 +149,7 @@ The constants are at the top of `bin/run_analysis.py`.
   minutes. Smaller chunks end sooner.
 - After saving: closing the workers takes about 1.5 minutes. Once the log says `All output saved`,
   Ctrl+C is safe.
-- Reference: `all` for 2024 (every signal point, 368 M events) took 44 minutes (10 waiting for the
+- Reference: `all` for 2024 (137 signal points, 368 M events, one batch) took 44 minutes (10 waiting for the
   first worker, 1.5 preprocessing, 26 processing on 60 to 90 workers, 1.5 saving, 3.5 closing),
   against 8.2 hours on a laptop.
 - Tested and not worth changing: skipping the preprocessing (it overlaps the wait for workers),

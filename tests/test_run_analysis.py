@@ -728,6 +728,133 @@ def test_local_composite_reports_failed_runs(monkeypatch):
                     "rerun DYJets as single-sample runs; rerun the points with --signal-points WR8000_N750.")
 
 
+def _composite_fileset(points=("WR2000_N100", "WR2000_N1100")):
+    """Data, backgrounds and signal points as a composite fileset holds them: dataset keys differ from
+    the sample names, and the electron samples of all points come before the muon samples."""
+    def entry(sample, datatype, group):
+        return {"files": {}, "metadata": {"sample": sample, "datatype": datatype, "physics_group": group}}
+
+    fileset, sample_to_group = {}, {}
+    for group, datatype, n in (("EGamma", "data", 3), ("Muon", "data", 2), ("DYJets", "mc", 3), ("Other", "mc", 2)):
+        for i in range(n):
+            fileset[f"/{group}{i}/x/NANOAOD"] = entry(f"{group}{i}", datatype, group)
+            sample_to_group[f"{group}{i}"] = group
+    for flavour in ("El", "Mu"):
+        for point in points:
+            fileset[f"{flavour}_{point}"] = entry(f"{flavour}_{point}", "mc", "Signal")
+            sample_to_group[f"{flavour}_{point}"] = f"Signal:{point}"
+    return fileset, sample_to_group
+
+
+def test_composite_groups_keep_an_output_file_together():
+    """One group per output file, with every dataset of the file, data first, then backgrounds, then signal."""
+    fileset, sample_to_group = _composite_fileset()
+    groups = run_analysis.composite_groups(fileset, sample_to_group)
+    assert [(group, kind, len(datasets)) for group, kind, datasets in groups] == [
+        ("EGamma", "data", 3), ("Muon", "data", 2), ("DYJets", "mc", 3), ("Other", "mc", 2),
+        ("Signal:WR2000_N100", "signal", 2), ("Signal:WR2000_N1100", "signal", 2)]
+    assert groups[4][2] == ["El_WR2000_N100", "Mu_WR2000_N100"]
+
+
+def test_next_batch_takes_whole_groups_of_one_kind():
+    fileset, sample_to_group = _composite_fileset()
+    groups = run_analysis.composite_groups(fileset, sample_to_group)
+    names = lambda batch: [group for group, _, _ in batch]
+    assert names(run_analysis.next_batch(groups, 4)) == ["EGamma"]             # Muon would make five
+    assert names(run_analysis.next_batch(groups, 50)) == ["EGamma", "Muon"]    # never into the next kind
+    assert names(run_analysis.next_batch(groups, 1)) == ["EGamma"]             # a large group goes alone
+    assert names(run_analysis.next_batch(groups[4:], 3)) == ["Signal:WR2000_N100"]
+
+
+def test_condor_batch_datasets():
+    """The measured 2024 signal output (3.25 MB per dataset): 218 datasets fit a 6 GB worker's merge with
+    the margin; larger workers are held at the 1 GB result the submitting process unpacks."""
+    assert run_analysis.condor_batch_datasets(3.25e6, 6e9) == 218
+    assert run_analysis.condor_batch_datasets(3.25e6, 8e9) == 307
+    assert run_analysis.condor_batch_datasets(3.25e6, 16e9) == 307
+    assert run_analysis.condor_batch_datasets(3.25e6, 2e9) == 1     # nothing fits: one output file at a time
+
+
+def test_worker_memory_from_the_scheduler_or_the_request():
+    class Client:
+        def __init__(self, workers):
+            self.workers = workers
+
+        def scheduler_info(self, **kwargs):
+            return {"workers": self.workers}
+
+    two = Client({"a": {"memory_limit": 8e9}, "b": {"memory_limit": 6e9}})
+    assert run_analysis._worker_memory_bytes(two, "16GB") == 6e9
+    assert run_analysis._worker_memory_bytes(Client({}), "8GB") == 8e9
+
+
+def test_condor_composite_runs_in_batches(monkeypatch):
+    """A composite on Condor is processed in batches of whole output files, each saved before the next.
+    The first batch of a kind is small; the largest dataset output seen sets the size of the next ones.
+    A failed batch is reported and the others are saved (every 2024 signal point in one run was 8.5 GB
+    and its last merge killed 6 GB and 16 GB workers)."""
+    import pickle
+
+    import wrcoffea.save_hists as save_hists_mod
+
+    points = [f"WR2000_N{n}" for n in (100, 300, 500, 700, 900, 1100, 1300, 1500)]
+    fileset, sample_to_group = _composite_fileset(points)
+    small, large = bytes(90), bytes(140)
+    size = lambda payload: len(pickle.dumps(payload, protocol=pickle.HIGHEST_PROTOCOL))
+    monkeypatch.setattr(run_analysis, "CONDOR_FIRST_BATCH_DATASETS", 4)
+    monkeypatch.setattr(run_analysis, "CONDOR_BATCH_RESULT_MAX", "600B")
+    assert 600 // size(small) == 5 and 600 // size(large) == 3
+
+    calls = []
+
+    def process(args, sub_fileset, *, client, condor=False):
+        samples = [info["metadata"]["sample"] for info in sub_fileset.values()]
+        calls.append(samples)
+        if "Other0" in samples or "El_WR2000_N900" in samples:
+            raise RuntimeError("KilledWorker")
+        return {sample: (large if sample == "Mu_WR2000_N700" else small) for sample in samples}
+
+    class Client:
+        def scheduler_info(self, **kwargs):
+            return {"workers": {"w": {"memory_limit": 6e9}}}
+
+    saved, dumps = [], []
+    monkeypatch.setattr(run_analysis, "_process_fileset", process)
+    monkeypatch.setattr(run_analysis, "_dump_dask_diagnostics", lambda client, label: dumps.append(label))
+    monkeypatch.setattr(save_hists_mod, "save_histograms",
+                        lambda hists, group_args: saved.append((group_args.sample, group_args.mass, sorted(hists))))
+    args = SimpleNamespace(sample="all", era="RunIII2024Summer24", unskimmed=False, debug=False, worker_memory="6GB")
+
+    failed = run_analysis._run_condor_composite(args, fileset, client=Client(), sample_to_group=sample_to_group)
+
+    pair = lambda *names: [f"{flavour}_{n}" for n in names for flavour in ("El", "Mu")]   # point by point
+    assert calls == [
+        ["EGamma0", "EGamma1", "EGamma2"], ["Muon0", "Muon1"],          # data: first batch of four, then five
+        ["DYJets0", "DYJets1", "DYJets2"], ["Other0", "Other1"],        # backgrounds, the second fails
+        pair("WR2000_N100", "WR2000_N300"),                             # signal: first batch of four
+        pair("WR2000_N500", "WR2000_N700"),                             # five fit; one output here is larger
+        pair("WR2000_N900"), pair("WR2000_N1100"), pair("WR2000_N1300"), pair("WR2000_N1500"),   # so three fit
+    ]
+    assert failed == [("Other", None), ("Signal", "WR2000_N900")]
+    assert dumps == ["run_analysis_RunIII2024Summer24_all_condor"] * 2
+    assert [(sample, mass) for sample, mass, _ in saved] == (
+        [("EGamma", None), ("Muon", None), ("DYJets", None)]
+        + [("Signal", point) for point in points if point != "WR2000_N900"])
+    assert saved[3][2] == ["El_WR2000_N100", "Mu_WR2000_N100"]          # both samples of a point in its file
+    assert run_analysis.composite_failure_line("all", failed) == (
+        "Composite mode all: 2 run(s) failed (1 sample(s), 1 signal point(s)); "
+        "rerun Other as single-sample runs; rerun the points with --signal-points WR2000_N900.")
+
+
+def test_batch_runs_name_a_split_group_by_its_sample():
+    """With --split-groups the output files of tt_tW are TTbar and tW; a failed batch names tt_tW once."""
+    entry = lambda sample: {"files": {}, "metadata": {"sample": sample, "datatype": "mc", "physics_group": "tt_tW"}}
+    fileset = {"TTto2L2Nu": entry("TTto2L2Nu"), "TWminusto2L2Nu": entry("TWminusto2L2Nu")}
+    groups = run_analysis.composite_groups(fileset, {"TTto2L2Nu": "TTbar", "TWminusto2L2Nu": "tW"})
+    assert [group for group, _, _ in groups] == ["TTbar", "tW"]
+    assert run_analysis._batch_runs(groups, fileset) == [("tt_tW", None)]
+
+
 def test_validate_mass_outside_the_csv_needs_fileset():
     """Signal --mass must be a point of the era's CSV, unless --fileset names the fileset that holds it."""
     args = _dy_args("RunIISummer20UL18", None)
