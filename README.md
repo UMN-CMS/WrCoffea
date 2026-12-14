@@ -11,7 +11,7 @@ This repository is the analysis framework for the CMS search for a right-handed 
 For first-time setup (cloning, the virtual environment, the grid proxy, the Condor container), see **[Getting Started](docs/getting_started.md)**. In short:
 
 ```bash
-git clone --recursive -b billy_dev https://github.com/UMN-CMS/WrCoffea.git && cd WrCoffea
+git clone --recursive https://github.com/UMN-CMS/WrCoffea.git && cd WrCoffea
 python3.12 -m venv .venv && .venv/bin/pip install -e ".[xrootd,test]"
 voms-proxy-init --rfc --voms cms -valid 192:00                            # grid proxy for the skims
 ```
@@ -50,7 +50,7 @@ All of 2024 in one command, on LPC Condor. From an LPC login node, with a CMS gr
 hostname                                    # note it: tmux attach works only on this node
 voms-proxy-init --voms cms --valid 192:00   # lets the workers read the skims (8 days)
 cd ~/nobackup
-git clone -b billy_dev https://github.com/UMN-CMS/WrCoffea.git && cd WrCoffea
+git clone https://github.com/UMN-CMS/WrCoffea.git && cd WrCoffea
 curl -OL https://raw.githubusercontent.com/CoffeaTeam/lpcjobqueue/main/bootstrap.sh
 bash bootstrap.sh
 ```
@@ -135,7 +135,7 @@ cd WR_Plotter
 - `--dir` is the name of the directory under `WR_Plotter/rootfiles/<Run>/<Year>/<Era>/`: the date the production ran, or its `--dir`.
 - `--dy <tag>` picks a DY variant file of the set, `WRAnalyzer_DYJets_<tag>.root` (the table below). Without it the stack uses the default LO HT-binned DY, `WRAnalyzer_DYJets.root`, and stops when that file is missing.
 
-The cutflow tables, signal plots, event-weight plots and DY comparisons take the same `--era`, `--dir` and `--dy`. See **[WR Plotter](https://github.com/UMN-CMS/WR_Plotter/blob/billyDev/README.md)** for every script, its options and its outputs.
+The cutflow tables, signal plots, event-weight plots and DY comparisons take the same `--era`, `--dir` and `--dy`. See **[WR Plotter](https://github.com/UMN-CMS/WR_Plotter/blob/main/README.md)** for every script, its options and its outputs.
 
 ---
 
@@ -339,8 +339,8 @@ tests/       # Automated test suite (pytest)
 - `jsonpog/`, `reweights/`, `pdf_sets/`, `muon_highpt/` - Correction payloads: POG JSONs, the DY reweights, the PDF sets, the high-pT muon corrections
 
 **`WR_Plotter/`** - Plotting Submodule
-- Separate repository, branch `billyDev`; the analyzer's histograms are written into it
-- See [`WR_Plotter/README.md`](https://github.com/UMN-CMS/WR_Plotter/blob/billyDev/README.md) for every script
+- Separate repository; the analyzer's histograms are written into it
+- See [`WR_Plotter/README.md`](https://github.com/UMN-CMS/WR_Plotter/blob/main/README.md) for every script
 
 **`scripts/`** - Derivations and Campaigns
 - Cross sections (`genxsec_campaign.py`), luminosities (`processed_lumi.py`), PDF sets, the DY Z-pT reweight and jet-pT reshape derivations, the signal k-factor campaign (`signal_kfactor/`), the Run 2 payload converters (the UL subjet corrections: `ul_subjet_jerc.py`)
@@ -383,7 +383,7 @@ The data/MC ratio of such a run means nothing: one file carries the full sum of 
 - **[Running on Condor](docs/condor.md)** - HTCondor at the LPC: setup, the shared cluster, measured defaults, logs
 - **[Skimming](docs/skimming.md)** - The skim campaign: selection, branch policy, workflow, verification, Condor
 - **[Systematics Status](docs/systematics_status.md)** - Which systematic uncertainties are done per era
-- **[WR Plotter](https://github.com/UMN-CMS/WR_Plotter/blob/billyDev/README.md)** - Every plotting script, its options and outputs
+- **[WR Plotter](https://github.com/UMN-CMS/WR_Plotter/blob/main/README.md)** - Every plotting script, its options and outputs
 
 ---
 
@@ -392,7 +392,7 @@ The data/MC ratio of such a run means nothing: one file carries the full sum of 
 To point WrCoffea at the latest plotter commit:
 ```bash
 cd WR_Plotter
-git switch billyDev
+git switch main
 git pull
 cd ..
 git commit -am "Point WR_Plotter at $(git -C WR_Plotter rev-parse --short HEAD)"

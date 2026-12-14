@@ -7,7 +7,7 @@ Rucio account, usually your CERN username.
 
 ```bash
 # Clone under nobackup
-cd ~/nobackup && git clone --recursive --branch billy_dev https://github.com/UMN-CMS/WrCoffea.git && cd WrCoffea
+cd ~/nobackup && git clone --recursive https://github.com/UMN-CMS/WrCoffea.git && cd WrCoffea
 
 # A proxy the Condor jobs can use for the whole campaign (8 days)
 voms-proxy-init --rfc --voms cms -valid 192:00 --out ~/nobackup/x509up

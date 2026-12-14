@@ -6,14 +6,13 @@ tests.
 ## Clone
 
 ```bash
-git clone --recursive -b billy_dev https://github.com/UMN-CMS/WrCoffea.git
+git clone --recursive https://github.com/UMN-CMS/WrCoffea.git
 cd WrCoffea
 git submodule update --init --recursive      # if the clone was made without --recursive
 ```
 
-The analyzer is on branch `billy_dev`, the plotter submodule on `billyDev`. The default branch
-`main` is far behind and has the old documentation, so clone with `-b billy_dev`. Run every command
-from the repository root: `data/...` and `WR_Plotter/rootfiles/...` are resolved relative to it.
+Run every command from the repository root: `data/...` and `WR_Plotter/rootfiles/...` are resolved
+relative to it.
 
 ## Environment
 
