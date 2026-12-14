@@ -12,8 +12,14 @@ High-level flow per chunk:
 Output conventions:
     - Canonical histogram naming: output dict key == numeric axis name == ROOT stem.
     - All physics histograms carry categorical axes: (process, region, syst).
-    - `fill_cutflows()` writes a nested `output["cutflow"]` structure with both
-        weighted and unweighted one-bin hists plus PackedSelection cutflow hists.
+    - Cutflows contain labeled one-cut and cumulative histograms with raw
+        counts and base-weight yields/variances, before per-region lepton SFs.
+    - Data is blinded unless ``unblind``: no signal regions, and the ee/mumu
+        cutflows stop before the mll cut (policy in ``wrcoffea.regions``).
+    - MC carries ``event_weights[region]["positive"|"negative"]``: event
+        counts vs log10|w| of the region's nominal weight (not with compute_sumw),
+        and ``event_weights[region]["components"]``: one distribution per
+        factor of that weight (see ``histograms.fill_event_weights``).
 
 Notes for distributed execution (Dask/Condor):
     - correctionlib payloads are cached per worker process.
@@ -26,19 +32,22 @@ from coffea.analysis_tools import Weights, PackedSelection
 from coffea.lumi_tools import LumiMask
 import awkward as ak
 import numpy as np
+import copy
+import re
 import os
 import logging
 from coffea.nanoevents.methods import vector
 from wrcoffea.analysis_config import (
-    CUTS, ELECTRON_JSONS, JME_JSONS, LUMI_JSONS, LUMI_UNC, LUMIS, MUON_JSONS, PILEUP_JSONS,
+    CUTS, DY_RESHAPE_JSONS, DY_ZPT_REWEIGHT_JSONS, ELECTRON_JSONS, HEM_VETO, JME_JSONS, LUMI_JSONS, LUMI_UNC, LUMIS,
+    DY_REWEIGHT_DATASETS, MUON_JSONS, PILEUP_JSONS, PREFIRING_ERAS, SIGNAL_KFACTOR_JSONS,
     SEL_MIN_TWO_AK4_JETS_PTETA, SEL_MIN_TWO_AK4_JETS_ID,
     SEL_TWO_PTETA_ELECTRONS, SEL_TWO_PTETA_MUONS, SEL_TWO_PTETA_EM,
     SEL_TWO_ID_ELECTRONS, SEL_TWO_ID_MUONS, SEL_TWO_ID_EM,
     SEL_E_TRIGGER, SEL_MU_TRIGGER, SEL_EMU_TRIGGER,
-    SEL_DR_ALL_PAIRS_GT0P4, SEL_MLL_GT200, SEL_MLLJJ_GT800, SEL_MLLJJ_LT800, SEL_MLL_GT400,
-    SEL_TWO_TIGHT_ELECTRONS, SEL_TWO_TIGHT_MUONS, SEL_TWO_TIGHT_EM,
+    SEL_DR_ALL_PAIRS_GT0P4, SEL_HEM_VETO, SEL_HEM_VETO_BOOSTED_SR, SEL_HEM_VETO_BOOSTED_CR, SEL_MLL_GT200, SEL_MLLJJ_GT800, SEL_MLLJJ_LT800, SEL_MLL_GT400,
+    SEL_TWO_TIGHT_LEPTONS, SEL_TWO_TIGHT_ELECTRONS, SEL_TWO_TIGHT_MUONS, SEL_TWO_TIGHT_EM, SEL_NO_THIRD_TIGHT_LEPTON,
     SEL_LEAD_TIGHT_PT60, SEL_SUBLEAD_TIGHT_PT53, SEL_MIN_TWO_AK4_JETS,
-    SEL_60_MLL_150,
+    SEL_60_MLL_150, DYCR_MLL_SPLIT, SEL_MLL_60_100, SEL_MLL_100_150,
     SEL_BOOSTEDTAG, SEL_LEAD_TIGHT_PT60_BOOSTED, SEL_DYCR_MASK,
     SEL_ATLEAST1AK8_DPHI_GT2, SEL_AK8JETS_WITH_LSF,
     SEL_MUMU_DYCR, SEL_EE_DYCR, SEL_MUMU_SR, SEL_EE_SR,
@@ -48,24 +57,138 @@ from wrcoffea.analysis_config import (
     SEL_SF_LEPTON_IN_AK8, SEL_NO_OF_LEPTON_IN_AK8,
     SEL_OF_LEPTON_IN_AK8, SEL_NO_SF_LEPTON_IN_AK8,
     SEL_MLL_GT200_BOOSTED, SEL_MLJ_GT800_BOOSTED,
+    SEL_MIN_ONE_AK8_PTETA, SEL_MIN_ONE_AK8_MSD, SEL_MIN_ONE_AK8_ID,
+    SEL_ONE_PTETA_ELECTRON, SEL_ONE_PTETA_MUON, SEL_ONE_ID_ELECTRON, SEL_ONE_ID_MUON,
+    SEL_MIN_ONE_AK8_LSF, SEL_SF_LOOSE_LEPTON, SEL_OF_LOOSE_LEPTON,
+    SEL_EE_SR_NOLSF, SEL_MUMU_SR_NOLSF, SEL_EMU_CR_NOLSF, SEL_MUE_CR_NOLSF,
+    SEL_MLL_GT200_BOOSTED_NOLSF, SEL_MLJ_GT800_BOOSTED_NOLSF,
+)
+from wrcoffea.dy_reshape import dy_reshape_weight
+from wrcoffea.dy_reweight import DY_PROCESS_GROUP, dy_zpt_weight
+from wrcoffea.signal_kfactor import SIGNAL_PROCESS_GROUP, mass_point_key, signal_kfactor_weight
+from wrcoffea.pdf_weights import (
+    ALPHAS_SOURCE, CHUNKS_KEY, MEMBERS_KEY, NO_PDF, PDF_SOURCE, PdfMembers, pdf_set, sample_lhaid,
 )
 from wrcoffea.era_utils import ERA_MAPPING
-from wrcoffea.scale_factors import muon_sf, muon_trigger_sf, electron_trigger_sf, electron_reco_sf, electron_id_sf, pileup_weight, jet_veto_event_mask, apply_jet_corrections, apply_electron_scale_smearing, verify_scale_smearing, verify_muon_scale_smearing, apply_muon_scale_smearing
+from wrcoffea.regions import (
+    RESOLVED_REGIONS, BOOSTED_REGIONS, added_selections, build_regions, check_unblind_allowed, validate_variants,
+)
+from wrcoffea.systematics import (
+    DIRECTIONS, MEMBERS, NOMINAL, SHAPE, WEIGHT,
+    normalize_families, normalize_omitted, producible, production_config,
+    resolve_syst_observables,
+)
+from wrcoffea.histograms import all_histogram_names
+from wrcoffea.scale_factors import muon_sf, muon_sf_loose, muon_trigger_sf, electron_reco_sf, electron_id_sf, electron_trigger_sf, lsf_sf, pileup_weight, jet_veto_event_mask, jet_veto_jet_mask, jet_veto_mode, apply_jet_corrections, apply_electron_scale_smearing, verify_scale_smearing, verify_muon_scale_smearing, apply_muon_scale_smearing
+from wrcoffea.histograms import CUTFLOW_FINAL_REGIONS
 from wrcoffea.histograms import (
     RESOLVED_HIST_SPECS, BOOSTED_HIST_SPECS, RESOLVED_2D_HIST_SPECS, BOOSTED_2D_HIST_SPECS,
     _booking_specs, create_hist, create_hist2D,
     fill_resolved_histograms, fill_boosted_histograms, fill_cutflows, fill_boosted_cutflows,
+    fill_event_weights, GENWEIGHT_COMPONENT, NORMALIZATION_COMPONENT,
 )
-import gc
 
 ak.behavior.update(vector.behavior)
 logger = logging.getLogger(__name__)
+_WARN_ONCE_ANALYZER: set = set()
 
 # Cache correctionlib payloads per worker process (avoid re-reading JSON every chunk).
 _CORRECTIONSET_CACHE = {}
 
 # Warn-once cache (per worker process) to avoid log spam.
 _WARN_ONCE: set[str] = set()
+
+# NanoAODv12 (2022/2023) stores a wrong Jet_jetId lepton-veto bit.  The JME Jet ID page's repair: start from the
+# Tight bit, add the forward cuts to Tight, and build the lepton veto for |eta| <= 2.7 from the energy fractions.
+NANOAOD_V12_ERAS = ("Run3Summer22", "Run3Summer22EE", "Run3Summer23", "Run3Summer23BPix")
+
+
+# Fallback of signal_flavour_masks for a chunk without LHEPart: the flavour of a single-flavour signal dataset.
+SIGNAL_DATASET_FLAVOURS = {"WRtoNEltoElElJJ": "ee", "WRtoNMutoMuMuJJ": "mumu"}
+
+
+def signal_flavour_masks(lhe_part, n_events, dataset=None):
+    """``{"ee": mask, "mumu": mask}``: the events of each generator lepton flavour of a signal chunk, from its
+    outgoing LHE leptons (status 1, |pdgId| 11 or 13; one flavour per W_R -> l N -> l l q q' event); from the
+    dataset name when the chunk has no LHEPart.  None when neither tells (the cutflows then take every event).
+
+    The signal cutflows use them so that the ee and mumu chains of a mass point, whose file holds both its
+    electron and its muon sample, count only their own flavour (issue #107).
+    """
+    if lhe_part is not None and {"pdgId", "status"} <= set(lhe_part.fields):
+        pdg = abs(lhe_part.pdgId[lhe_part.status == 1])
+        n_e = ak.to_numpy(ak.sum(pdg == 11, axis=1))
+        n_mu = ak.to_numpy(ak.sum(pdg == 13, axis=1))
+        return {"ee": (n_e > 0) & (n_mu == 0), "mumu": (n_mu > 0) & (n_e == 0)}
+    name = (dataset or "").lstrip("/")
+    for prefix, channel in SIGNAL_DATASET_FLAVOURS.items():
+        if name.startswith(prefix):
+            return {c: np.full(n_events, c == channel) for c in ("ee", "mumu")}
+    return None
+
+
+def _sf_ratio(weighted, base):
+    """Per event, weighted / base: what a region multiplies onto the base weight (1 where the base is 0)."""
+    w = np.asarray(weighted, dtype=np.float64)
+    b = np.asarray(base, dtype=np.float64)
+    return np.divide(w, b, out=np.ones_like(b), where=b != 0)
+
+
+def _both(a, b):
+    """Per-object AND of two jagged masks; an all-empty mask (type ``var * unknown``) counts as boolean."""
+    def _as_bool(m):
+        return ak.enforce_type(m, "var * bool") if str(ak.type(m).content) == "var * unknown" else m
+    return _as_bool(a) & _as_bool(b)
+
+
+def ak4_tight_lepton_veto_from_bits(jets, era):
+    """AK4 Tight-with-lepton-veto ID for the eras whose NanoAOD has ``Jet_jetId`` (UL v9 and 2022/2023 v12).
+
+    v9: the lepton-veto bit (``jetId & 4``).  v12: the JME repair of the Tight bit (``jetId & 2``)."""
+    if era not in NANOAOD_V12_ERAS:
+        # coffea's Jet.isTightLeptonVeto is that bit
+        return jets.isTightLeptonVeto if hasattr(jets, "isTightLeptonVeto") else (jets.jetId & 4) != 0
+    abseta = np.abs(jets.eta)
+    tight = ((jets.jetId & 2) != 0) & (
+        (abseta <= 2.7)
+        | ((abseta <= 3.0) & (jets.neHEF < 0.99))
+        | ((abseta > 3.0) & (jets.neEmEF < 0.4))
+    )
+    return tight & ((abseta > 2.7) | ((jets.muEF < 0.8) & (jets.chEmEF < 0.8)))
+
+
+# Run 2 single-lepton trigger ORs per year (AN-19-083 Table 1; the UL16 eras share 2016).  Branch names
+# without the "HLT_" prefix, as NanoAOD stores them under events.HLT.
+# Run 2 single-lepton paths per year (AN-19-083 Table 1; SKFlat HNWRAnalyzer.C initializeAnalyzer).  2017 has no
+# Ele115: it was off for the first ~5 fb-1 and Run 2 left it out.  The Run 2 data were the SingleElectron and
+# SingleMuon primary datasets only (no SinglePhoton), which the UL16/UL16APV/UL17 data configs follow; the Photon
+# paths still count on those streams, as in Run 2.
+RUN2_TRIGGERS = {
+    "RunIISummer20UL16APV": {"e": ("Ele27_WPTight_Gsf", "Photon175", "Ele115_CaloIdVT_GsfTrkIdT"),
+                             "mu": ("Mu50", "TkMu50")},
+    "RunIISummer20UL16": {"e": ("Ele27_WPTight_Gsf", "Photon175", "Ele115_CaloIdVT_GsfTrkIdT"),
+                          "mu": ("Mu50", "TkMu50")},
+    "RunIISummer20UL17": {"e": ("Ele35_WPTight_Gsf", "Photon200"),
+                          "mu": ("Mu50", "OldMu100", "TkMu100")},
+    "RunIISummer20UL18": {"e": ("Ele32_WPTight_Gsf", "Photon200", "Ele115_CaloIdVT_GsfTrkIdT"),
+                          "mu": ("Mu50", "OldMu100", "TkMu100")},
+}
+
+
+def _l1_prefiring_weights(events, era):
+    """(nominal, up, down) L1 prefiring weights of the events, from the NanoAOD ``L1PreFiringWeight`` record
+    (``Nom``/``Up``/``Dn``; the flat ``L1PreFiringWeight_*`` branches when the schema did not group them)."""
+    import numpy as np
+
+    rec = getattr(events, "L1PreFiringWeight", None)
+    if rec is not None and hasattr(rec, "Nom"):
+        nom, up, dn = rec.Nom, rec.Up, rec.Dn
+    elif hasattr(events, "L1PreFiringWeight_Nom"):
+        nom, up, dn = events.L1PreFiringWeight_Nom, events.L1PreFiringWeight_Up, events.L1PreFiringWeight_Dn
+    else:
+        raise RuntimeError(f"era '{era}' is listed in config.yaml prefiring_eras but the events carry no "
+                           "L1PreFiringWeight branches")
+    return (np.asarray(nom, dtype=np.float64), np.asarray(up, dtype=np.float64), np.asarray(dn, dtype=np.float64))
 
 
 class WrAnalysis(processor.ProcessorABC):
@@ -80,23 +203,82 @@ class WrAnalysis(processor.ProcessorABC):
 
     Parameters
     - `mass_point`: optional signal mass label (carried through for naming).
-    - `enabled_systs`: list of enabled systematic families. Currently supported:
-      - `lumi`: add `LumiUp`/`LumiDown` variations as histogram `syst` axis values.
+    - `enabled_systs`: list of enabled systematic families (see
+      ``wrcoffea.systematics.FAMILIES``).  Weight families add entries to the
+      histogram ``syst`` axis from one selection pass; shape families re-run
+      the selection on shifted kinematics; normalization families (``lumi``)
+      are not filled at event level at all, the writer scales the nominal.
+    - `syst_observables`: which histograms receive the non-Nominal entries.
+      ``None``, empty, or ``["fit"]`` selects the fit observables
+      (``wrcoffea.systematics.FIT_OBSERVABLES``, the default since
+      2026-10-12); ``["all"]`` every histogram except
+      ``wrcoffea.systematics.NEVER_VARIED`` (the eta-phi maps); otherwise an
+      explicit list of histogram names.
+    - `omit_systs`: source names (e.g. ``ElectronTrigSf``) deliberately left
+      out although their family is enabled.  Recorded in the output so the
+      omission is never mistaken for coverage.
     - `region`: which analysis region to run ("resolved", "boosted", or "both").
-    - `compute_sumw`: if True, compute sum-of-genWeights on-the-fly instead of
-      using the pre-computed ``genEventSumw`` from metadata. Histograms are filled
-      without the ``/sumw`` normalization; the caller must divide by the accumulated
-      ``_sumw`` per dataset after processing.
+    - `compute_sumw`: if True, compute sum-of-genWeights over all input events
+      before filtering instead of using the pre-computed ``genEventSumw`` from
+      metadata. Histograms are filled without the ``/sumw`` normalization; the
+      caller must divide by the accumulated ``_sumw`` per dataset after processing.
+    - `dy_zpt_reweight`: apply the DY Z-pT (QCD x EW) reweighting to ``DYJets``
+      for eras with a payload in ``config.yaml``.  Default False (since
+      2026-10-12 the default DY is the LO HT-binned sample at its NNLO cross
+      section, not reweighted; ``--dy-reweight`` in ``bin/run_analysis.py``).
+      The ``dyzpt`` systematic family needs it enabled.
+    - `signal_kfactor`: apply the k(m_lN)/<k> shape reweighting to ``Signal``
+      for eras with a payload in ``config.yaml`` (default True).
+    - `dy_reshape`: apply the data-driven DY reshape vs jet pT to ``DYJets``
+      for eras with a payload in ``config.yaml`` (default False).  It is
+      derived on top of the Z-pT reweighting, so it is only applied when
+      that is on too.  The ``dyreshape`` systematic family needs it enabled.
+    - `unblind`: also build the signal regions for data and keep its full
+      cutflows (default False: data is blinded, see ``wrcoffea.regions``).
+      Only Run 2 data may be unblinded; MC is never blinded.  Recorded in
+      the production configuration of every chunk.
     """
-    def __init__(self, mass_point, enabled_systs=None, region="both", compute_sumw=False, tf_study=False):
+    def __init__(self, mass_point, enabled_systs=None, region="both", compute_sumw=False,
+                 region_variants=None, syst_observables=None, omit_systs=None,
+                 dy_zpt_reweight=False, signal_kfactor=True, dy_reshape=False,
+                 save_events=False, unblind=False):
         self._signal_sample = mass_point
         self._compute_sumw = compute_sumw
-        self._tf_study = tf_study
-        enabled = enabled_systs or []
-        self._enabled_systs = {str(s).strip().lower() for s in enabled if str(s).strip()}
+        # --save-events: also keep the per-event (mass, nominal weight) of the
+        # signal regions (resolved: mass_fourobject, boosted: mass_twoobject),
+        # written as TTrees next to the histograms (save_hists).
+        self._save_events = bool(save_events)
+        # Blinding: data never builds the signal regions (or their variants)
+        # and its ee/mumu cutflows stop before the mll cut, unless unblinded.
+        self._blind = not bool(unblind)
+        self._dy_zpt_reweight = bool(dy_zpt_reweight)
+        self._dy_reshape = bool(dy_reshape) and self._dy_zpt_reweight
+        self._signal_kfactor = bool(signal_kfactor)
+        # Extra regions derived from nominal ones by dropping cuts (see
+        # wrcoffea.regions).  Validated up front so bad names fail before processing.
+        self._region_variants = validate_variants(region_variants or ())
+        self._enabled_systs = normalize_families(enabled_systs)
+        if "dyzpt" in self._enabled_systs and not self._dy_zpt_reweight:
+            raise ValueError("The dyzpt family varies the DY Z-pT reweighting, which is off: "
+                             "pass dy_zpt_reweight=True.")
+        if "dyreshape" in self._enabled_systs and not self._dy_reshape:
+            raise ValueError("The dyreshape family varies the DY reshape, which is off: pass "
+                             "dy_reshape=True and dy_zpt_reweight=True.")
+        # None -> every histogram gets every variation; otherwise a frozenset
+        # of histogram names (Nominal is always filled everywhere).
+        self._syst_observables = resolve_syst_observables(syst_observables, all_histogram_names())
+        self._omit_systs = normalize_omitted(omit_systs)
+        self._sources_by_era = {}
         self._region = region.lower() if region else "both"
         if self._region not in ("resolved", "boosted", "both"):
             raise ValueError(f"Invalid region '{region}'. Must be 'resolved', 'boosted', or 'both'.")
+        # What this run was asked to produce, recorded in every chunk so the
+        # writer can demand every region and variation and refuse to merge
+        # payloads made with different settings.
+        self._syst_config = production_config(
+            self._enabled_systs, self._omit_systs, self._syst_observables,
+            region=self._region, variants=self._region_variants, blind=self._blind,
+        )
         booking = _booking_specs()
         def _make_output():
             out = {}
@@ -133,24 +315,33 @@ class WrAnalysis(processor.ProcessorABC):
             return events
 
         json_path = os.environ.get("LUMI_JSON") or LUMI_JSONS.get(mc_campaign)
-        if json_path:
-            try:
-                mask = LumiMask(json_path)
-                events = events[mask(events.run, events.luminosityBlock)]
-                if len(events) == 0:
-                    key = f"lumi_mask_empty::{mc_campaign}"
-                    if key not in _WARN_ONCE:
-                        _WARN_ONCE.add(key)
-                        logger.warning(f"All events removed by lumi mask for era '{mc_campaign}'.")
-            except OSError as e:
-                logger.warning(f"Failed to load lumi JSON '{json_path}': {e}")
-        else:
-            logger.warning(f"No lumi JSON found for era '{mc_campaign}'. Data left unmasked.")
-
+        if not json_path:
+            raise ValueError(f"No golden JSON configured for era '{mc_campaign}' (config.yaml lumi_jsons): "
+                             "data cannot be run without its certified-lumisection mask.")
+        try:
+            mask = LumiMask(json_path)
+        except OSError as e:
+            raise RuntimeError(f"Cannot read the golden JSON '{json_path}' for era '{mc_campaign}': {e}") from e
+        events = events[mask(events.run, events.luminosityBlock)]
+        if len(events) == 0:
+            key = f"lumi_mask_empty::{mc_campaign}"
+            if key not in _WARN_ONCE:
+                _WARN_ONCE.add(key)
+                logger.warning(f"All events removed by lumi mask for era '{mc_campaign}'.")
         return events
+    # JME Run 3 recommendation for the ECAL bad-calibration problem of runs 362433 to 367144 (late 2022 and
+    # early 2023): the NanoAOD ecalBadCalibFilter flag is not to be used there; instead an event is rejected
+    # when its PuppiMET exceeds 100 GeV and a jet with pT > 50 GeV in -0.5 < eta < -0.1, -2.1 < phi < -1.8
+    # with a neutral or charged EM fraction above 0.9 is back to back with it (dphi > 2.9).  The recipe is on
+    # PuppiMET; PF MET was used until 2026-10-11, when the skims did not carry PuppiMET (the two differ on a
+    # few events per million).  MC never has these run numbers, so only data is affected.
     def ecal_bad_calib_filter(self, events):
+        if "PuppiMET" not in events.fields:
+            raise ValueError("The 2022/2023 ECAL bad-calibration veto needs the PuppiMET collection "
+                             "(JME recipe for runs 362433 to 367144); the input has none.")
         run_mask = (events.run >= 362433) & (events.run <= 367144)
-        dphi = np.abs(events.Jet.phi - events.MET.phi) # to be replaced with Puppi MET in the next iteration of skims for 2022 and 2023
+        met = events.PuppiMET
+        dphi = np.abs(events.Jet.phi - met.phi)
         dphi = ak.where(dphi > np.pi, 2*np.pi - dphi, dphi)
         bad_jet = (
             (events.Jet.pt > 50) &
@@ -160,40 +351,66 @@ class WrAnalysis(processor.ProcessorABC):
             (dphi > 2.9)
         )
 
-        reject = (events.MET.pt > 100) & ak.any(bad_jet, axis=1) & run_mask
+        reject = (met.pt > 100) & ak.any(bad_jet, axis=1) & run_mask
         return reject
 
-    def apply_noise_filter(self, events, mc_campaign, is_signal):
-        if is_signal :
-            logger.warning(f"Processign signal events. Noise filters are not applied.")
-            return events
-        common_flags = (
-            events.Flag.goodVertices &
-            events.Flag.globalSuperTightHalo2016Filter &
-            events.Flag.EcalDeadCellTriggerPrimitiveFilter &
-            events.Flag.BadPFMuonFilter &
-            events.Flag.BadPFMuonDzFilter &
-            events.Flag.hfNoisyHitsFilter &
-            events.Flag.eeBadScFilter
+    # MET-filter flags required for every era (data, background MC, and signal).
+    _COMMON_NOISE_FLAGS = (
+        "goodVertices",
+        "globalSuperTightHalo2016Filter",
+        "EcalDeadCellTriggerPrimitiveFilter",
+        "BadPFMuonFilter",
+        "eeBadScFilter",
+    )
+    # Only present in newer NanoAOD; applied whenever available.
+    _OPTIONAL_NOISE_FLAGS = ("BadPFMuonDzFilter", "hfNoisyHitsFilter")
+
+    def _noise_flag(self, events, name, mc_campaign):
+        """Return ``events.Flag.<name>``; a required flag the input lacks stops the run."""
+        flags = getattr(events, "Flag", None)
+        if flags is not None and hasattr(flags, name):
+            return getattr(flags, name)
+        raise ValueError(
+            f"MET filter flag '{name}' is required for era '{mc_campaign}' but the input has no "
+            f"Flag.{name}: the noise filters cannot be applied. Check the skim's branch policy or the era's "
+            "filter list in apply_noise_filter."
         )
-        if mc_campaign in ("RunIISummer20UL18", "Run2Autumn18"):
-            mask = (
-                common_flags &
-                events.Flag.HBHENoiseFilter &
-                events.Flag.HBHENoiseIsoFilter &
-                events.Flag.ecalBadCalibFilter
-            )            
-        elif mc_campaign in ("Run3Summer22", "Run3Summer23BPix","Run3Summer22EE", "Run3Summer23"):
-            mask = common_flags & ~self.ecal_bad_calib_filter(events)
-            
-        elif (mc_campaign == "RunIII2024Summer24"):
-            mask = common_flags & events.Flag.ecalBadCalibFilter
-            
+
+    def apply_noise_filter(self, events, mc_campaign):
+        """Apply the recommended MET noise filters for the era.
+
+        Applied to data, background MC, and signal alike (AN-19-083 Sec. 4
+        requires all events to pass the MET filters).  Flags that only exist
+        in newer NanoAOD are applied when present; a missing required flag
+        stops the run (an unfiltered sample would otherwise pass silently).
+        """
+        mask = ak.ones_like(events.event, dtype=bool)
+        for name in self._COMMON_NOISE_FLAGS:
+            mask = mask & self._noise_flag(events, name, mc_campaign)
+        flags = getattr(events, "Flag", None)
+        for name in self._OPTIONAL_NOISE_FLAGS:
+            if flags is not None and hasattr(flags, name):
+                mask = mask & getattr(flags, name)
+
+        if mc_campaign in ("RunIISummer20UL17", "RunIISummer20UL18", "Run2Autumn18"):
+            for name in ("HBHENoiseFilter", "HBHENoiseIsoFilter", "ecalBadCalibFilter"):
+                mask = mask & self._noise_flag(events, name, mc_campaign)
+        elif mc_campaign in ("RunIISummer20UL16APV", "RunIISummer20UL16"):
+            # JME Run 2 UL recommendation: the HBHE filters in every year, ecalBadCalibFilter only for 2017 and 2018
+            for name in ("HBHENoiseFilter", "HBHENoiseIsoFilter"):
+                mask = mask & self._noise_flag(events, name, mc_campaign)
+        elif mc_campaign in ("Run3Summer22", "Run3Summer22EE", "Run3Summer23", "Run3Summer23BPix"):
+            mask = mask & ~self.ecal_bad_calib_filter(events)
+        elif mc_campaign == "RunIII2024Summer24":
+            mask = mask & self._noise_flag(events, "ecalBadCalibFilter", mc_campaign)
+        elif mc_campaign == "RunIII2025Summer25":
+            # JME Run 3 noise-filter list (2026-10-12): ecalBadCalibFilter for 2025-2026 is "under review", so only
+            # the common filters apply.
+            pass
         else:
             logger.warning(f"No known Era {mc_campaign}. Noise filters are not applied.")
-            mask = ak.ones_like(events.event, dtype=bool)
         return events[mask]
-    
+
     def select_leptons(self, events):
         """Build tight/loose lepton collections and bookkeeping masks.
 
@@ -216,8 +433,8 @@ class WrAnalysis(processor.ProcessorABC):
         ele_not_in_crack = (abs_ele_sc_eta <= 1.4442) | (abs_ele_sc_eta >= 1.566)
         
         # Split pT/eta (kinematics) and ID components.
-        ele_pteta_mask = (events.Electron.pt > CUTS["lepton_pt_min"]) & (np.abs(events.Electron.eta) < CUTS["lepton_eta_max"]) & ele_not_in_crack
-        mu_pteta_mask  = (events.Muon.pt > CUTS["lepton_pt_min"])     & (np.abs(events.Muon.eta) < CUTS["lepton_eta_max"])
+        ele_pteta_mask = (events.Electron.pt > CUTS["lepton_pt_min"]) & (np.abs(events.Electron.eta) < CUTS["electron_eta_max"]) & ele_not_in_crack
+        mu_pteta_mask  = (events.Muon.pt > CUTS["lepton_pt_min"])     & (np.abs(events.Muon.eta) < CUTS["muon_eta_max"])
 
         ele_id_mask = events.Electron.cutBased_HEEP
         mu_id_mask  = (events.Muon.highPtId == CUTS["muon_highPtId"]) & (events.Muon.tkRelIso < CUTS["muon_iso_max"])
@@ -280,23 +497,27 @@ class WrAnalysis(processor.ProcessorABC):
             "mu_pteta": mu_pteta_mask,
             "ele_id": ele_id_mask,
             "mu_id": mu_id_mask,
+            "mu_loose": muon_loose_mask,
+            "ele_loose": electron_loose_mask,
         }
 
         return tight_leps, loose_leps, masks
 
-    def select_jets(self, events, era, *, is_signal: bool = False):
+    def select_jets(self, events, era):
         """Select AK4 and AK8 jets and return (collections, per-object masks).
 
-        For eras with a JME JSON configured (backgrounds only), AK4 PUPPI
-        TightLeptonVeto is evaluated via correctionlib.  If the required
-        NanoAOD fields are missing, fall back to ``Jet.isTightLeptonVeto``
-        and warn once per worker.
+        For eras with a JME JSON configured (NanoAODv15), AK4 PUPPI TightLeptonVeto is
+        evaluated via correctionlib.  The other eras use ``Jet_jetId`` through
+        ``ak4_tight_lepton_veto_from_bits`` (the JME repair for NanoAODv12).
         """
         # ---------- AK4 ----------
         ak4_pteta_mask = (events.Jet.pt > CUTS["ak4_pt_min"]) & (np.abs(events.Jet.eta) < CUTS["ak4_eta_max"])
-        if era in JME_JSONS and (not is_signal):
+        if "passJetVeto" in events.Jet.fields:
+            # Run 2 jet veto (`jetveto_mode: jet`): a jet in a vetoed cell is out of acceptance.
+            ak4_pteta_mask = ak4_pteta_mask & events.Jet.passJetVeto
+        if era in JME_JSONS:
             try:
-                ak4_id_mask = self.jetid_mask_ak4puppi(events.Jet, era,jetid_name="AK4PUPPI_TightLeptonVeto")
+                ak4_id_mask = self.jetid_mask_ak4puppi(events.Jet, era, jetid_name="AK4PUPPI_TightLeptonVeto")
             except AttributeError as e:
                 # Fallback for missing fields (shouldn't happen after config fix)
                 key = f"jetid_fallback::{era}"
@@ -309,22 +530,20 @@ class WrAnalysis(processor.ProcessorABC):
                     )
                 ak4_id_mask = events.Jet.jetId >= 6
         else:
-            # For eras without jetid.json (including NanoAODv12 eras)
-            # Use isTightLeptonVeto if available, otherwise use jetId >= 6
-            if hasattr(events.Jet, 'isTightLeptonVeto'):
-                ak4_id_mask = events.Jet.isTightLeptonVeto
-            else:
-                # NanoAODv12 and earlier: use jetId integer flag (6 = TightLeptonVeto)
-                ak4_id_mask = events.Jet.jetId >= 6
+            ak4_id_mask = ak4_tight_lepton_veto_from_bits(events.Jet, era)
 
         ak4_mask = ak4_pteta_mask & ak4_id_mask
         ak4_jets = events.Jet[ak4_mask]
+        # NanoAOD orders jets by its own corrected pT; after our JEC and JER (and in every JES/JER pass)
+        # the order differs, so sort: j1 and j2 must be the two leading jets.
+        ak4_jets = ak4_jets[ak.argsort(ak4_jets.pt, axis=1, ascending=False)]
 
         # ---------- AK8 ----------
         ak8_pteta_mask = (events.FatJet.pt > CUTS["ak8_pt_min"]) & (np.abs(events.FatJet.eta) < CUTS["ak8_eta_max"])
         ak8_extra_sel = (events.FatJet.msoftdrop > CUTS["ak8_msoftdrop_min"])
         ak8_mask = ak8_pteta_mask & ak8_extra_sel
         ak8_jets = events.FatJet[ak8_mask]
+        ak8_jets = ak8_jets[ak.argsort(ak8_jets.pt, axis=1, ascending=False)]
 
         masks = {
             "ak4_pteta": ak4_pteta_mask,
@@ -376,26 +595,74 @@ class WrAnalysis(processor.ProcessorABC):
                 return getattr(HLT, name)
             return ak.Array(np.zeros(n, dtype=bool))  # fallback
 
-        # Electrons by run period
+        def any_of(names):
+            out = hlt(names[0])
+            for name in names[1:]:
+                out = out | hlt(name)
+            return out
+
+        # Electrons by run period (Run 2: the per-year paths of AN-19-083 Table 1)
         if run == "RunII":
-            e_trig = hlt("Ele32_WPTight_Gsf") | hlt("Photon200") | hlt("Ele115_CaloIdVT_GsfTrkIdT")
+            e_trig = any_of(RUN2_TRIGGERS.get(mc_campaign, RUN2_TRIGGERS["RunIISummer20UL18"])["e"])
         else:  # Run3 or unknown
             e_trig = (hlt("Ele30_WPTight_Gsf") | hlt("Photon200")
                       | hlt("Ele115_CaloIdVT_GsfTrkIdT") | hlt("Ele50_CaloIdVT_GsfTrkIdT_PFJet165"))
 
         # Muons by run period
         if run == "RunII":
-            mu_trig = hlt("Mu50") | hlt("OldMu100") | hlt("TkMu100")
+            mu_trig = any_of(RUN2_TRIGGERS.get(mc_campaign, RUN2_TRIGGERS["RunIISummer20UL18"])["mu"])
         elif run == "Run3":
-            mu_trig = hlt("Mu50") | hlt("HighPtTkMu100") | hlt("CascadeMu100")
+            # The Muon POG high-pT OR for Run 3 (muon-wiki documentation/hlt, 2026-05-07).  Mu50_L1SingleMuShower
+            # exists from 2022E on (not in 2022 B-D data or Run3Summer22 MC; hlt() gives False there).  The Run 3
+            # trigger SF payloads are measured for the first three paths only.
+            mu_trig = (hlt("Mu50") | hlt("HighPtTkMu100") | hlt("CascadeMu100")
+                       | hlt("Mu50_L1SingleMuShower"))
         else:  # unknown era — OR all known muon triggers as safe fallback
-            mu_trig = hlt("Mu50") | hlt("OldMu100") | hlt("TkMu100") | hlt("HighPtTkMu100") | hlt("CascadeMu100")
+            mu_trig = (hlt("Mu50") | hlt("OldMu100") | hlt("TkMu100") | hlt("HighPtTkMu100") | hlt("CascadeMu100")
+                       | hlt("Mu50_L1SingleMuShower"))
 
         emu_trig = mu_trig
 
         return e_trig, mu_trig, emu_trig
 
-    def resolved_selections(self, tight_leptons, ak4_jets, *, lepton_masks=None, jet_masks=None, triggers=None):
+    @staticmethod
+    def _hem_veto_ok(era, *leptons):
+        """Per-event True where none of *leptons* is an electron in the HEM 15/16 window.
+
+        Ported from the Run 2 ``HNWRAnalyzer::isHEMVetoEvent``: only the
+        leptons a region is built from are inspected, on electron eta and phi.
+        *leptons* are per-event optional candidates (None where absent); a
+        missing candidate never vetoes.  Eras without a ``hem_veto`` entry in
+        ``config.yaml`` return all True.
+        """
+        n = len(leptons[0])
+        window = HEM_VETO.get(era)
+        if window is None:
+            return np.ones(n, dtype=bool)
+        bad = np.zeros(n, dtype=bool)
+        for lep in leptons:
+            is_electron = ak.fill_none(abs(lep.pdgId) == 11, False)
+            in_window = ak.fill_none(
+                (lep.eta < window["eta_max"]) & (lep.phi > window["phi_min"]) & (lep.phi < window["phi_max"]),
+                False,
+            )
+            bad |= np.asarray(is_electron & in_window, dtype=bool)
+        return ~bad
+
+    def _add_dycr_split_selections(self, selections, mll):
+        """DY CR1 / CR2 halves for the ``dy-cr-split`` study, on *mll* (the tight pair in
+        resolved, the DY candidate pair in boosted).  Filled only when a requested region
+        variant uses them, so other runs keep their selections unchanged."""
+        added = added_selections(getattr(self, "_region_variants", ()))
+        if SEL_MLL_60_100 in added:
+            selections.add(SEL_MLL_60_100,
+                           ak.fill_none((mll > CUTS["mll_dy_low"]) & (mll < DYCR_MLL_SPLIT), False))
+        if SEL_MLL_100_150 in added:
+            selections.add(SEL_MLL_100_150,
+                           ak.fill_none((mll >= DYCR_MLL_SPLIT) & (mll < CUTS["mll_dy_high"]), False))
+
+    def resolved_selections(self, tight_leptons, ak4_jets, *, lepton_masks=None, jet_masks=None, triggers=None,
+                            era=None):
         """
         Build PackedSelection for the resolved region.
 
@@ -420,7 +687,8 @@ class WrAnalysis(processor.ProcessorABC):
                     - Selections are built on padded leading objects (`ak.pad_none`) so
                         mass/ΔR expressions are defined even when objects are missing.
         """
-        selections = PackedSelection()
+        # 64 slots: the nominal selections plus every study's (32 overflow with all studies on).
+        selections = PackedSelection(dtype="uint64")
 
         n_tight = ak.num(tight_leptons)
         n_ak4   = ak.num(ak4_jets)
@@ -442,7 +710,10 @@ class WrAnalysis(processor.ProcessorABC):
         j1, j2 = jpad[:, 0], jpad[:, 1]
 
         # Add criteria
-        selections.add("two_tight_leptons",      n_tight == 2)
+        selections.add(SEL_TWO_TIGHT_LEPTONS,    n_tight == 2)
+        # The third-lepton veto as its own cutflow row: after ">= 2 tight <flavour>" (the two_id_* rows) it removes
+        # the events with an extra tight lepton of either flavour (Billy, 2026-10-12).
+        selections.add(SEL_NO_THIRD_TIGHT_LEPTON, n_tight <= 2)
         selections.add("lead_tight_lepton_pt60", ak.fill_none(l1.pt > CUTS["lead_lepton_pt_min"], False))
         selections.add("sublead_tight_pt53",     ak.fill_none(l2.pt > CUTS["sublead_lepton_pt_min"], False))
         selections.add("min_two_ak4_jets",       n_ak4 >= 2)
@@ -457,6 +728,7 @@ class WrAnalysis(processor.ProcessorABC):
         selections.add("mll_gt400",    ak.fill_none(mll > CUTS["mll_sr_high_min"], False))
         selections.add("mlljj_gt800",  ak.fill_none(mlljj > CUTS["mlljj_min"], False))
         selections.add("mlljj_lt800",  ak.fill_none(mlljj < CUTS["mlljj_min"], False))
+        self._add_dycr_split_selections(selections, mll)
 
         # ΔR > 0.4 requirements among {l1, l2, j1, j2}.
         dr_ll   = ak.fill_none(l1.deltaR(l2) > CUTS["dr_min"], False)
@@ -467,6 +739,9 @@ class WrAnalysis(processor.ProcessorABC):
         dr_jj   = ak.fill_none(j1.deltaR(j2) > CUTS["dr_min"], False)
 
         selections.add("dr_all_pairs_gt0p4", dr_ll & dr_l1j1 & dr_l1j2 & dr_l2j1 & dr_l2j2 & dr_jj)
+
+        # HEM 15/16 veto on the two tight leptons (2018 only; all True elsewhere).
+        selections.add(SEL_HEM_VETO, self._hem_veto_ok(era, l1, l2))
 
         # Triggers
         if triggers is not None:
@@ -480,25 +755,34 @@ class WrAnalysis(processor.ProcessorABC):
 
         # Jet-level counts per event
         n_ak4_pteta = ak.sum(jet_masks["ak4_pteta"], axis=1)
-        n_ak4_id    = ak.sum(jet_masks["ak4_id"],    axis=1)
+        # ID row: jets passing pT/eta AND the ID together (Billy, 2026-10-14; an ID-only count let the two jet rows
+        # pass on different jets, e.g. a soft jet passing the ID and a hard jet with a lepton failing it)
+        n_ak4_id    = ak.sum(_both(jet_masks["ak4_pteta"], jet_masks["ak4_id"]), axis=1)
         selections.add("min_two_ak4_jets_pteta", n_ak4_pteta >= 2)
         selections.add("min_two_ak4_jets_id",    n_ak4_id    >= 2)
 
         # Lepton-level counts per event (separate by flavor)
         n_ele_pteta = ak.sum(lepton_masks["ele_pteta"], axis=1)
         n_mu_pteta  = ak.sum(lepton_masks["mu_pteta"],  axis=1)
-        n_ele_id    = ak.sum(lepton_masks["ele_id"],    axis=1)
-        n_mu_id     = ak.sum(lepton_masks["mu_id"],     axis=1)
+        # ID row: leptons passing pT/eta AND the ID together, i.e. tight leptons (Billy, 2026-10-12: an ID-only
+        # count let the pT/eta row and the ID row pass on different pairs of leptons, e.g. a HEEP electron at
+        # 35-53 GeV, so the next row mixed that mismatch with the third-lepton veto).
+        n_ele_id    = ak.sum(_both(lepton_masks["ele_pteta"], lepton_masks["ele_id"]), axis=1)
+        n_mu_id     = ak.sum(_both(lepton_masks["mu_pteta"],  lepton_masks["mu_id"]),  axis=1)
 
-        # pT/eta-only
-        selections.add("two_pteta_electrons", n_ele_pteta == 2)
-        selections.add("two_pteta_muons",     n_mu_pteta  == 2)
-        selections.add("two_pteta_em",        (n_ele_pteta == 1) & (n_mu_pteta == 1))
+        # Object-level cutflow rows.  These use "at least" counts so that an
+        # extra lepton failing the pT/eta cuts does not reject an event that the
+        # region keeps; the no_third_tight_lepton row that follows in the cutflow
+        # pins the count to exactly two tight leptons.
+        # pT/eta only
+        selections.add("two_pteta_electrons", n_ele_pteta >= 2)
+        selections.add("two_pteta_muons",     n_mu_pteta  >= 2)
+        selections.add("two_pteta_em",        (n_ele_pteta >= 1) & (n_mu_pteta >= 1))
 
-        # ID-only
-        selections.add("two_id_electrons", n_ele_id == 2)
-        selections.add("two_id_muons",     n_mu_id  == 2)
-        selections.add("two_id_em",        (n_ele_id == 1) & (n_mu_id == 1))
+        # pT/eta and ID (tight)
+        selections.add("two_id_electrons", n_ele_id >= 2)
+        selections.add("two_id_muons",     n_mu_id  >= 2)
+        selections.add("two_id_em",        (n_ele_id >= 1) & (n_mu_id >= 1))
 
         return selections
     
@@ -547,23 +831,25 @@ class WrAnalysis(processor.ProcessorABC):
         
         loose_electrons = (
             (events.Electron.pt > CUTS["lepton_pt_min"])
-            & (np.abs(events.Electron.eta) < CUTS["lepton_eta_max"])
+            & (np.abs(events.Electron.eta) < CUTS["electron_eta_max"])
             & ele_not_in_crack
             & (heep_flag | loose_noIso_mask)
         )
         return events.Electron[loose_electrons]
 
     def selectLooseMuons(self, events):
-        loose_muons = (events.Muon.pt > CUTS["lepton_pt_min"]) & (np.abs(events.Muon.eta) < CUTS["lepton_eta_max"]) & (events.Muon.highPtId == CUTS["muon_highPtId"])
+        loose_muons = (events.Muon.pt > CUTS["lepton_pt_min"]) & (np.abs(events.Muon.eta) < CUTS["muon_eta_max"]) & (events.Muon.highPtId == CUTS["muon_highPtId"])
         return events.Muon[loose_muons]
     
-    def selectAK8Jets(self,events,era, is_signal: bool = False):
-        """Baseline AK8 selection used in boosted categories."""
-        if era in JME_JSONS and (not is_signal):
+    def _ak8_masks(self, events, era):
+        """Per-jet masks of the AK8 requirements: ``pteta`` (pT and |eta|), ``msd`` (soft-drop mass) and ``id``
+        (the tight jet ID).  ``selectAK8Jets`` applies all three, ``selectAK8Jets_withLSF`` adds LSF3; the
+        boosted cutflow rows count them one at a time."""
+        if era in JME_JSONS:
             try:
-                ak8_id_mask = self.jetid_mask_ak4puppi(events.FatJet, era,jetid_name="AK8PUPPI_Tight")
+                ak8_id_mask = self.jetid_mask_ak4puppi(events.FatJet, era, jetid_name="AK8PUPPI_Tight")
             except AttributeError as e:
-                # Fallback for missing fields (shouldn't happen after config fix)                                                                        
+                # Fallback for missing fields (shouldn't happen after config fix)
                 key = f"jetid_fallback::{era}"
                 if key not in _WARN_ONCE:
                     _WARN_ONCE.add(key)
@@ -578,34 +864,21 @@ class WrAnalysis(processor.ProcessorABC):
                 ak8_id_mask = events.FatJet.isTight
             else:
                 ak8_id_mask = events.FatJet.jetId >= 6
+        return {
+            "pteta": (events.FatJet.pt > CUTS["ak8_pt_min"]) & (np.abs(events.FatJet.eta) < CUTS["ak8_eta_max"]),
+            "msd": events.FatJet.msoftdrop > CUTS["ak8_msoftdrop_min"],
+            "id": ak8_id_mask,
+        }
 
-        ak8_jets = (events.FatJet.pt > CUTS["ak8_pt_min"]) & (np.abs(events.FatJet.eta) < CUTS["ak8_eta_max"])  & (events.FatJet.msoftdrop > CUTS["ak8_msoftdrop_min"]) & ak8_id_mask
-        return events.FatJet[ak8_jets]
+    def selectAK8Jets(self,events,era):
+        """Baseline AK8 selection used in boosted categories."""
+        m = self._ak8_masks(events, era)
+        return events.FatJet[m["pteta"] & m["msd"] & m["id"]]
 
-    def selectAK8Jets_withLSF(self,events,era, is_signal: bool = False):
+    def selectAK8Jets_withLSF(self,events,era):
         """AK8 selection with LSF requirement used for boosted SR/CR definitions."""
-        if era in JME_JSONS and (not is_signal):
-            try:
-                ak8_id_mask = self.jetid_mask_ak4puppi(events.FatJet, era,jetid_name="AK8PUPPI_Tight")
-            except AttributeError as e:
-                # Fallback for missing fields (shouldn't happen after config fix)                                                                                            
-                key = f"jetid_fallback::{era}"
-                if key not in _WARN_ONCE:
-                    _WARN_ONCE.add(key)
-                    logger.warning(
-                        "correctionlib puppi JetID requested for era '%s' but required jet fields "
-                        "are missing; falling back to Jet.jetId>=6 for this worker process. "
-                        "(example error: %s)", era, e
-                    )
-                ak8_id_mask = events.FatJet.isTight #jetId >= 6                                                                                                              
-        else:
-            if hasattr(events.FatJet, 'isTight'):
-                ak8_id_mask = events.FatJet.isTight
-            else:
-                ak8_id_mask = events.FatJet.jetId >= 6
-
-        ak8_jets = (events.FatJet.pt > CUTS["ak8_pt_min"]) & (np.abs(events.FatJet.eta) < CUTS["ak8_eta_max"])  & (events.FatJet.msoftdrop > CUTS["ak8_msoftdrop_min"]) & (events.FatJet.lsf3 > CUTS["ak8_lsf3_min"]) & ak8_id_mask
-        return events.FatJet[ak8_jets]
+        m = self._ak8_masks(events, era)
+        return events.FatJet[m["pteta"] & m["msd"] & m["id"] & (events.FatJet.lsf3 > CUTS["ak8_lsf3_min"])]
 
     def _no_extra_tight_leptons(self, looseMuons, looseElectrons, tight_lep, sublead_lep):
         """Veto events with extra tight leptons beyond tight_lep and sublead_lep.
@@ -615,19 +888,23 @@ class WrAnalysis(processor.ProcessorABC):
         boolean that is True when no such extras exist.
         """
         dr_cut = CUTS["dr_loose_veto"]
+
+        def away(objs, ref):
+            # Per object: further than dr_cut from *ref*.  An event without *ref* protects no object (before
+            # 2026-10-14 its whole list was None, so the veto failed every event lacking the candidate and the
+            # cutflow charged those events to this row instead of the candidate's own row).
+            far = ak.fill_none(objs.deltaR(ref) > dr_cut, True)
+            return ak.where(ak.is_none(ref), ak.ones_like(objs.pt, dtype=bool), far)
+
         extra_tight_mu = ak.sum(
-            (looseMuons.tkRelIso < CUTS["muon_iso_max"]) &
-            (ak.fill_none(looseMuons.deltaR(tight_lep) > dr_cut, True)) &
-            (ak.fill_none(looseMuons.deltaR(sublead_lep) > dr_cut, True)),
+            (looseMuons.tkRelIso < CUTS["muon_iso_max"]) & away(looseMuons, tight_lep) & away(looseMuons, sublead_lep),
             axis=1
         )
         extra_tight_el = ak.sum(
-            (looseElectrons.cutBased_HEEP) &
-            (ak.fill_none(looseElectrons.deltaR(tight_lep) > dr_cut, True)) &
-            (ak.fill_none(looseElectrons.deltaR(sublead_lep) > dr_cut, True)),
+            (looseElectrons.cutBased_HEEP) & away(looseElectrons, tight_lep) & away(looseElectrons, sublead_lep),
             axis=1
         )
-        return (extra_tight_mu == 0) & (extra_tight_el == 0)
+        return ak.fill_none((extra_tight_mu == 0) & (extra_tight_el == 0), False)
 
     def boosted_selections(self, events, era, triggers=None):
         """Build boosted PackedSelection and the objects needed for boosted histogram filling.
@@ -636,24 +913,37 @@ class WrAnalysis(processor.ProcessorABC):
           (selections,
            tight_lep,
            ak8_cand_dy, dy_loose_lep,
-           ak8_cand, of_candidate, sf_candidate)
+           ak8_cand, of_candidate, sf_candidate,
+           nolsf)
+        where *nolsf* is None unless the ``nolsf`` region variant is requested; then it is
+        ``{"ak8": jet, "sf_candidate": ..., "of_candidate": ...}``, the SR / flavour-CR
+        objects rebuilt on the leading AK8 jet with |dphi| > 2 and no LSF requirement.
 
         Notes
         - Boosted selections are skipped entirely upstream if `FatJet/lsf3` is missing.
         - The returned per-event objects are used directly by `fill_boosted_histograms()`.
         """
 
-        selections = PackedSelection()
+        # 64 slots: the nominal selections plus every study's (32 overflow with all studies on).
+        selections = PackedSelection(dtype="uint64")
 
         # Object selections.
         looseElectrons = self.selectLooseElectrons(events)
         looseMuons = self.selectLooseMuons(events)
         looseElectrons = ak.with_field(looseElectrons, "electron", "flavor")
         looseMuons = ak.with_field(looseMuons, "muon", "flavor")
-        is_signal = (getattr(events, "metadata", {}) or {}).get("physics_group") == "Signal"
-        AK8Jets = self.selectAK8Jets(events,era,is_signal=is_signal)
-        AK8Jets_withLSF = self.selectAK8Jets_withLSF(events,era,is_signal=is_signal)
-        AK4Jets_inc, _, _ = self.select_jets(events, era, is_signal=is_signal)
+        ak8 = self._ak8_masks(events, era)
+        ak8_base = ak8["pteta"] & ak8["msd"] & ak8["id"]
+        ak8_lsf = ak8_base & (events.FatJet.lsf3 > CUTS["ak8_lsf3_min"])
+        AK8Jets = events.FatJet[ak8_base]            # selectAK8Jets
+        AK8Jets_withLSF = events.FatJet[ak8_lsf]     # selectAK8Jets_withLSF
+        # Boosted cutflow object rows (2026-10-19): the AK8 requirements one at a time, "at least one" (the
+        # resolved chain's "at least two"); the LSF row sits after the DY routing in the chain.
+        selections.add(SEL_MIN_ONE_AK8_PTETA, ak.sum(ak8["pteta"], axis=1) >= 1)
+        selections.add(SEL_MIN_ONE_AK8_MSD, ak.sum(ak8["pteta"] & ak8["msd"], axis=1) >= 1)
+        selections.add(SEL_MIN_ONE_AK8_ID, ak.sum(ak8_base, axis=1) >= 1)
+        selections.add(SEL_MIN_ONE_AK8_LSF, ak.sum(ak8_lsf, axis=1) >= 1)
+        AK4Jets_inc, _, _ = self.select_jets(events, era)
         # define tight by querying loose
         tight_mask_e = (looseElectrons.cutBased_HEEP)
         tightElectrons_inc = looseElectrons[tight_mask_e]
@@ -661,32 +951,41 @@ class WrAnalysis(processor.ProcessorABC):
         ## define loose 
         cut_bitmap = looseElectrons.vidNestedWPBitmap
         loose_e_mask = self.ElectronCut(cut_bitmap, id_level=2)
+        # The extra-tight-lepton veto counts every HEEP electron, also one that fails the loose ID.
+        vetoElectrons = looseElectrons
         looseElectrons = looseElectrons[loose_e_mask]
         ## -- tight muons --- ##
         tight_mask_mu = (looseMuons.tkRelIso < CUTS["muon_iso_max"])
         tightMuons_inc = looseMuons[tight_mask_mu]
         tightMuons_inc = tightMuons_inc[ak.argsort(tightMuons_inc.pt, axis=1, ascending=False)]
+        # Tight-lepton rows of the boosted cutflow: pT/eta (electrons: and the ECAL crack veto on the supercluster
+        # eta, as select_leptons), then pT/eta and the ID together, i.e. tight; "at least one" of the chain's flavour.
+        if "deltaEtaSC" in events.Electron.fields:
+            abs_sc_eta = np.abs(events.Electron.eta + events.Electron.deltaEtaSC)
+        else:
+            abs_sc_eta = np.abs(events.Electron.eta)
+        ele_pteta = ((events.Electron.pt > CUTS["lepton_pt_min"]) & (np.abs(events.Electron.eta) < CUTS["electron_eta_max"])
+                     & ((abs_sc_eta <= 1.4442) | (abs_sc_eta >= 1.566)))
+        mu_pteta = (events.Muon.pt > CUTS["lepton_pt_min"]) & (np.abs(events.Muon.eta) < CUTS["muon_eta_max"])
+        selections.add(SEL_ONE_PTETA_ELECTRON, ak.sum(ele_pteta, axis=1) >= 1)
+        selections.add(SEL_ONE_PTETA_MUON, ak.sum(mu_pteta, axis=1) >= 1)
+        selections.add(SEL_ONE_ID_ELECTRON, ak.num(tightElectrons_inc) >= 1)
+        selections.add(SEL_ONE_ID_MUON, ak.num(tightMuons_inc) >= 1)
 
-        # Slim to common fields before concatenating to avoid UnionArrays
-        def _to_candidate(col):
-            d_eta_sc = col.deltaEtaSC if hasattr(col, "deltaEtaSC") else ak.zeros_like(col.eta)            
+        # Slim to common fields before concatenating to avoid UnionArrays.
+        # Keep deltaEtaSC so downstream electron SFs can use supercluster eta.
+        def _to_boosted_candidate(col):
+            d_eta_sc = col.deltaEtaSC if hasattr(col, "deltaEtaSC") else ak.zeros_like(col.eta)
             return ak.zip(
-                {
-                    "pt": col.pt, 
-                    "eta": col.eta, 
-                    "phi": col.phi,
-                    "mass": col.mass, 
-                    "charge": col.charge, 
-                    "flavor": col.flavor,
-                    "pdgId" : col.pdgId,
-                    "deltaEtaSC": d_eta_sc
-                },
+                {"pt": col.pt, "eta": col.eta, "phi": col.phi,
+                 "mass": col.mass, "charge": col.charge, "pdgId": col.pdgId,
+                 "flavor": col.flavor, "deltaEtaSC": d_eta_sc},
                 with_name="PtEtaPhiMCandidate",
             )
-        looseLeptons = ak.concatenate((_to_candidate(looseElectrons), _to_candidate(looseMuons)), axis=1)
+
+        looseLeptons = ak.concatenate([_to_boosted_candidate(looseElectrons), _to_boosted_candidate(looseMuons)], axis=1)
         looseLeptons = looseLeptons[ak.argsort(looseLeptons.pt, axis=1, ascending=False)]
-        
-        tightLeptons_inc = ak.concatenate((_to_candidate(tightElectrons_inc), _to_candidate(tightMuons_inc)), axis=1)
+        tightLeptons_inc = ak.concatenate([_to_boosted_candidate(tightElectrons_inc), _to_boosted_candidate(tightMuons_inc)], axis=1)
         tightLeptons_inc = tightLeptons_inc[ak.argsort(tightLeptons_inc.pt, axis=1, ascending=False)]
         # Define a resolved-like tag and take boosted as the complement.
         has_two_leptons = ak.num(tightLeptons_inc) >= 2
@@ -749,6 +1048,9 @@ class WrAnalysis(processor.ProcessorABC):
         of_loose = looseLeptons[abs(looseLeptons.pdgId) != abs(tight_lep.pdgId)]
         sf_loose = sf_loose[ak.argsort(sf_loose.pt, axis=1, ascending=False)]
         of_loose = of_loose[ak.argsort(of_loose.pt, axis=1, ascending=False)]
+        # The loose partner before its in-jet requirement (boosted cutflow rows); None where there is no tight lepton.
+        selections.add(SEL_SF_LOOSE_LEPTON, ak.fill_none(ak.num(sf_loose) >= 1, False))
+        selections.add(SEL_OF_LOOSE_LEPTON, ak.fill_none(ak.num(of_loose) >= 1, False))
 
         # DY pair check.
         mll_pairs  = (tight_lep + sf_loose).mass
@@ -782,11 +1084,13 @@ class WrAnalysis(processor.ProcessorABC):
         is_sublead_e = sublead_pdgID ==11
         DYCR_mask = has_dy_pair & (mlj_dy > CUTS["mlljj_min"])
         selections.add(SEL_DYCR_MASK, DYCR_mask)
+        self._add_dycr_split_selections(selections, mll_dy)
         # Veto extra tight leptons for DY CR.
         no_extra_tight_dyCR = self._no_extra_tight_leptons(
-            looseMuons, looseElectrons, tight_lep, DY_loose_lep)
+            looseMuons, vetoElectrons, tight_lep, DY_loose_lep)
 
         # Case 2: SR (no DY, SF near AK8, no OF near AK8).
+        AK8Jets_withLSF = AK8Jets_withLSF[ak.argsort(AK8Jets_withLSF.pt, axis=1, ascending=False)]
         flag_ak8Jet_lsf = ak.num(AK8Jets_withLSF)>=1
         AK8Jets_withLSF = ak.pad_none(AK8Jets_withLSF, 1, axis=1)
         dphi_lsf       = ak.fill_none(abs(AK8Jets_withLSF.delta_phi(tight_lep)),0.0)
@@ -814,10 +1118,12 @@ class WrAnalysis(processor.ProcessorABC):
         pt_dilept_sr  = (tight_lep + AK8_cand).pt
         pt_lj_sr = (tight_lep + sf_candidate).pt
 
-        SR_mask = is_sr & (mlj_sr > CUTS["mlljj_min"]) & (mll_sr > CUTS["mll_sr_min"])
+        # Mass requirements are separate selections (SEL_MLL_GT200_BOOSTED,
+        # SEL_MLJ_GT800_BOOSTED) so regions can be composed with or without them.
+        SR_mask = is_sr
         # Veto extra tight leptons for SR.
         no_extra_tight_sr = self._no_extra_tight_leptons(
-            looseMuons, looseElectrons, tight_lep, sf_candidate)
+            looseMuons, vetoElectrons, tight_lep, sf_candidate)
 
         # Case 3: Flavor CR (no DY, OF near AK8).
         is_cr = (~has_dy_pair) & (~ak.is_none(of_candidate))  & ak.is_none(sf_candidate) #(~sf_exist) & of_exist #(~ak.is_none(of_candidate))  & ak.is_none(sf_candidate)  
@@ -830,10 +1136,10 @@ class WrAnalysis(processor.ProcessorABC):
         pt_dilept_cr  = (tight_lep + AK8_cand).pt
         pt_lj_cr = (tight_lep + of_candidate).pt
 
-        CR_mask = is_cr & (mlj_cr > CUTS["mlljj_min"]) & (mll_cr > CUTS["mll_sr_min"])
+        CR_mask = is_cr
         # Veto extra tight leptons for flavor CR.
         no_extra_tight_flav_cr = self._no_extra_tight_leptons(
-            looseMuons, looseElectrons, tight_lep, of_candidate)
+            looseMuons, vetoElectrons, tight_lep, of_candidate)
 
         # Expanded boosted cutflow selections.
         selections.add(SEL_LEAD_IS_ELECTRON, is_lead_e)
@@ -848,6 +1154,7 @@ class WrAnalysis(processor.ProcessorABC):
         mll_boosted = ak.where(~ak.is_none(sf_candidate), mll_sr, mll_cr)
         selections.add(SEL_MLL_GT200_BOOSTED, ak.fill_none(mll_boosted > CUTS["mll_sr_min"], False))
         selections.add(SEL_MLJ_GT800_BOOSTED, ak.fill_none(mlj_sr > CUTS["mlljj_min"], False))
+        added = added_selections(getattr(self, "_region_variants", ()))
 
         # Triggers.
         if triggers is not None:
@@ -862,38 +1169,67 @@ class WrAnalysis(processor.ProcessorABC):
         mue_cr = muTrig & CR_mask & is_lead_mu & no_extra_tight_flav_cr # lead mu, loose e                                                                        
         ee_sr = eTrig & SR_mask & is_lead_e & no_extra_tight_sr
         mumu_sr = muTrig & SR_mask &  is_lead_mu & no_extra_tight_sr
-        selections.add(SEL_MUMU_DYCR, mumu_dy_cr & is_sublead_mu)
-        selections.add(SEL_EE_DYCR,  ee_dy_cr & is_sublead_e)
-        selections.add(SEL_MUMU_SR,  mumu_sr & is_sublead_mu_sr)
-        selections.add(SEL_EE_SR,    ee_sr & is_sublead_e_sr)
-        selections.add(SEL_EMU_CR,   emu_cr & is_sublead_mu_cr)
-        selections.add(SEL_MUE_CR,   mue_cr & is_sublead_e_cr)
+        # HEM 15/16 veto (2018 only) on the leading tight lepton and the
+        # sub-leading candidate each region is built from.
+        hem_ok_dy = ak.Array(self._hem_veto_ok(era, tight_lep, DY_loose_lep))
+        hem_ok_sr = ak.Array(self._hem_veto_ok(era, tight_lep, sf_candidate))
+        hem_ok_cr = ak.Array(self._hem_veto_ok(era, tight_lep, of_candidate))
+        selections.add(SEL_MUMU_DYCR, mumu_dy_cr & is_sublead_mu & hem_ok_dy)
+        selections.add(SEL_EE_DYCR,  ee_dy_cr & is_sublead_e & hem_ok_dy)
+        selections.add(SEL_MUMU_SR,  mumu_sr & is_sublead_mu_sr & hem_ok_sr)
+        selections.add(SEL_EE_SR,    ee_sr & is_sublead_e_sr & hem_ok_sr)
+        selections.add(SEL_EMU_CR,   emu_cr & is_sublead_mu_cr & hem_ok_cr)
+        selections.add(SEL_HEM_VETO_BOOSTED_SR, hem_ok_sr)
+        selections.add(SEL_HEM_VETO_BOOSTED_CR, hem_ok_cr)
+        selections.add(SEL_MUE_CR,   mue_cr & is_sublead_e_cr & hem_ok_cr)
 
-        # Transfer factor study: boosted low-mass regions with mlj < 800 GeV.
-        if self._tf_study:
-            SR_mask_tf_low = is_sr & (mlj_sr < CUTS["mlljj_min"]) & (mll_sr > CUTS["mll_sr_min"])
-            CR_mask_tf_low = is_cr & (mlj_cr < CUTS["mlljj_min"]) & (mll_cr > CUTS["mll_sr_min"])
+        nolsf = None
+        if SEL_EE_SR_NOLSF in added:
+            nolsf = self._nolsf_selections(
+                selections, era, eTrig, muTrig, tight_lep, is_lead_e, is_lead_mu, has_dy_pair,
+                AK8_cand_dy, sf_loose, of_loose, looseMuons, vetoElectrons,
+            )
 
-            ee_sr_tf_low = eTrig & SR_mask_tf_low & is_lead_e & no_extra_tight_sr
-            mumu_sr_tf_low = muTrig & SR_mask_tf_low & is_lead_mu & no_extra_tight_sr
-            emu_cr_tf_low = eTrig & CR_mask_tf_low & is_lead_e & no_extra_tight_flav_cr
-            mue_cr_tf_low = muTrig & CR_mask_tf_low & is_lead_mu & no_extra_tight_flav_cr
+        return selections, tight_lep, AK8_cand_dy,DY_loose_lep, AK8_cand,of_candidate, sf_candidate, nolsf
 
-            selections.add("mumu_sr_tf_low", mumu_sr_tf_low & is_sublead_mu_sr)
-            selections.add("ee_sr_tf_low", ee_sr_tf_low & is_sublead_e_sr)
-            selections.add("emu_cr_tf_low", emu_cr_tf_low & is_sublead_mu_cr)
-            selections.add("mue_cr_tf_low", mue_cr_tf_low & is_sublead_e_cr)
+    def _nolsf_selections(self, selections, era, eTrig, muTrig, tight_lep, is_lead_e, is_lead_mu, has_dy_pair,
+                          jet, sf_loose, of_loose, looseMuons, vetoElectrons):
+        """The ``nolsf`` region variant (AN-19-083 Fig. 12): the boosted SR / flavour-CR region masks
+        and masses rebuilt on *jet*, the leading AK8 jet with |dphi| > 2 and no LSF requirement (the DY
+        CR jet), exactly as ``boosted_selections`` builds them on the LSF jet.  Fills the ``*_NOLSF``
+        selections and returns the objects the histograms of these regions are filled with."""
+        dr = CUTS["dr_ak8_loose"]
+        sf_cand = ak.firsts(sf_loose[jet.deltaR(sf_loose) < dr])
+        of_cand = ak.firsts(of_loose[jet.deltaR(of_loose) < dr])
+        is_sr = (~has_dy_pair) & (~ak.is_none(sf_cand)) & ak.is_none(of_cand)
+        is_cr = (~has_dy_pair) & (~ak.is_none(of_cand)) & ak.is_none(sf_cand)
+        no_extra_sr = self._no_extra_tight_leptons(looseMuons, vetoElectrons, tight_lep, sf_cand)
+        no_extra_cr = self._no_extra_tight_leptons(looseMuons, vetoElectrons, tight_lep, of_cand)
+        hem_sr = ak.Array(self._hem_veto_ok(era, tight_lep, sf_cand))
+        hem_cr = ak.Array(self._hem_veto_ok(era, tight_lep, of_cand))
+        sub_sr, sub_cr = abs(sf_cand.pdgId), abs(of_cand.pdgId)
 
-        return selections, tight_lep, AK8_cand_dy,DY_loose_lep, AK8_cand,of_candidate, sf_candidate
+        def add(name, mask):
+            selections.add(name, ak.fill_none(mask, False))
 
-    def build_event_weights(
-        self, events, metadata, is_mc, 
-        tight_muons=None, tight_electrons=None,
-        loose_muons=None, loose_electrons=None
-    ):
-        """Builds weights for a specific slice of events based on provided lepton collections."""
+        add(SEL_EE_SR_NOLSF, eTrig & is_sr & is_lead_e & no_extra_sr & (sub_sr == 11) & hem_sr)
+        add(SEL_MUMU_SR_NOLSF, muTrig & is_sr & is_lead_mu & no_extra_sr & (sub_sr == 13) & hem_sr)
+        add(SEL_EMU_CR_NOLSF, eTrig & is_cr & is_lead_e & no_extra_cr & (sub_cr == 13) & hem_cr)
+        add(SEL_MUE_CR_NOLSF, muTrig & is_cr & is_lead_mu & no_extra_cr & (sub_cr == 11) & hem_cr)
+        mll = ak.where(~ak.is_none(sf_cand), (tight_lep + sf_cand).mass, (tight_lep + of_cand).mass)
+        add(SEL_MLL_GT200_BOOSTED_NOLSF, mll > CUTS["mll_sr_min"])
+        add(SEL_MLJ_GT800_BOOSTED_NOLSF, (tight_lep + jet).mass > CUTS["mlljj_min"])
+        return {"ak8": jet, "sf_candidate": sf_cand, "of_candidate": of_cand}
+
+    def build_event_weights(self, events, metadata, is_mc):
+        """
+        Base event weights (no lepton SFs — those are applied per-region):
+          - MC: genWeight × xsec × lumi / sumw + pileup + DY Z-pT reweight
+          - Data: unit weights
+        """
         n = len(events)
-        weights = Weights(n)
+        # Individual factors are kept for the event-weight component histograms.
+        weights = Weights(n, storeIndividual=True)
 
         if is_mc:
             # --- Base Weights ---
@@ -904,259 +1240,743 @@ class WrAnalysis(processor.ProcessorABC):
                 event_weight = events.genWeight * xsec * lumi * 1000.0
             else:
                 sumw = float(metadata.get("genEventSumw"))
+                if sumw == 0.0:
+                    raise ZeroDivisionError(
+                        f"genEventSumw is zero for dataset '{metadata.get('sample')}'."
+                    )
                 event_weight = events.genWeight * xsec * lumi * 1000.0 / sumw
 
             weights.add("event_weight", event_weight)
 
+            # Pileup reweighting.
             era = metadata.get("era")
             if era in PILEUP_JSONS:
                 pu_nom, pu_up, pu_down = pileup_weight(events, era)
                 weights.add("pileup", pu_nom, weightUp=pu_up, weightDown=pu_down)
 
-            # --- Muon Scale Factors ---
-            if era in MUON_JSONS:
-                if tight_muons is not None:
-                    mu_sfs = muon_sf(tight_muons, era)
-                    for comp, (nom, up, down) in mu_sfs.items():
-                        weights.add(f"muon_tight_{comp}_sf", nom, weightUp=up, weightDown=down)
-                    t_nom, t_up, t_down = muon_trigger_sf(tight_muons, era)
-                    weights.add("muon_trig_sf", t_nom, weightUp=t_up, weightDown=t_down)
-                
-                if loose_muons is not None:
-                    l_mu_sfs = muon_sf(loose_muons, era, True)
-                    for comp, (nom, up, down) in l_mu_sfs.items():
-                        weights.add(f"muon_loose_{comp}_sf", nom, weightUp=up, weightDown=down)
+            # L1 prefiring (Run 2 UL): the NanoAOD per-event weight, ECAL + muon
+            # in 2016/2017, muon only in 2018 (config.yaml prefiring_eras).
+            if era in PREFIRING_ERAS:
+                pf_nom, pf_up, pf_down = _l1_prefiring_weights(events, era)
+                weights.add("prefiring", pf_nom, weightUp=pf_up, weightDown=pf_down)
 
-            # --- Electron Scale Factors ---
-            if era in ELECTRON_JSONS:
-                if tight_electrons is not None:
-                    e_reco = electron_reco_sf(tight_electrons, era)
-                    weights.add("electron_tight_reco_sf", e_reco[0], weightUp=e_reco[1], weightDown=e_reco[2])
-                    e_id = electron_id_sf(tight_electrons, era)
-                    weights.add("electron_tight_id_sf", e_id[0], weightUp=e_id[1], weightDown=e_id[2])
-                    # e_trig = electron_trigger_sf(tight_electrons, era)
-                    # weights.add("electron_trig_sf", e_trig[0], weightUp=e_trig[1], weightDown=e_trig[2])
+            # DY Z-pT reweighting (QCD NLO/LO x EW, ported from the Run 2
+            # HNWRAnalyzer).  Non-trivial only for the DY sample the payload was
+            # derived for; other MC (and other DY samples, e.g. NLO) gets the
+            # identity so the variation labels still exist for coverage.
+            dy = None
+            if self._dy_zpt_reweight and era in DY_ZPT_REWEIGHT_JSONS:
+                dy = dy_zpt_weight(events, era, is_dy=self._dy_reweight_target(metadata))
+                weights.add("dy_zpt", dy["nominal"])
 
-                if loose_electrons is not None:
-                    e_l_reco = electron_reco_sf(loose_electrons, era)
-                    weights.add("electron_loose_reco_sf", e_l_reco[0], weightUp=e_l_reco[1], weightDown=e_l_reco[2])
-                    # e_l_id = electron_id_sf(loose_electrons, era)
-                    # weights.add("electron_loose_id_sf", e_l_id[0], weightUp=e_l_id[1], weightDown=e_l_id[2])
+            # Signal NLO/LO k-factor vs gen m(lN), divided by the per-mass-point
+            # average (shape only; the configured xsec already carries <k>).
+            if self._signal_kfactor and era in SIGNAL_KFACTOR_JSONS \
+                    and metadata.get("physics_group") == SIGNAL_PROCESS_GROUP:
+                kf = signal_kfactor_weight(
+                    events, era, mass_point=self._mass_point_key(metadata), is_signal=True,
+                )
+                weights.add("signal_kfactor", kf["nominal"])
 
-            syst_weights = {"Nominal": weights.weight()}
-            # Optional lumi uncertainty (produces syst histograms only if enabled).
-            if "lumi" in self._enabled_systs:
-                era_key = metadata.get("era")
-                delta = LUMI_UNC.get(era_key)
-                if delta is None:
-                    logger.warning(
-                        f"No luminosity uncertainty defined for era '{era_key}'. "
-                        "Skipping lumiUp/lumiDown systematics."
-                    )
-                else:
-                    ones = np.ones(n, dtype=np.float32)
-                    weights.add(
-                        "lumi",
-                        ones,
-                        weightUp=ones * (1.0 + float(delta)),
-                        weightDown=ones * (1.0 - float(delta)),
-                    )
-                    syst_weights["Nominal"] = weights.weight()
-                    syst_weights["LumiUp"] = weights.weight(modifier="lumiUp")
-                    syst_weights["LumiDown"] = weights.weight(modifier="lumiDown")
+            syst_weights = {NOMINAL: weights.weight()}
+            # "lumi" is a normalization systematic: it is never filled at
+            # event level.  save_hists scales the nominal histogram instead.
 
-            # Optional pileup uncertainty.
-            if "pileup" in self._enabled_systs:
-                era_key = metadata.get("era")
-                if era_key in PILEUP_JSONS:
-                    syst_weights["PileupUp"] = weights.weight(modifier="pileupUp")
-                    syst_weights["PileupDown"] = weights.weight(modifier="pileupDown")
-            # Optional scale-factor uncertainties (muon + electron SFs.
-            
-            if "sf" in self._enabled_systs:
-                era_key = metadata.get("era")
-                if tight_muons is not None and era_key in MUON_JSONS:
-                    for comp in ["reco", "id", "iso"]:
-                        camel = f"Muon{comp.capitalize()}Sf"
-                        syst_weights[f"{camel}Up"] = weights.weight(modifier=f"muon_{comp}_sfUp")
-                        syst_weights[f"{camel}Down"] = weights.weight(modifier=f"muon_{comp}_sfDown")
-                    syst_weights["MuonTrigSfUp"] = weights.weight(modifier="muon_trig_sfUp")
-                    syst_weights["MuonTrigSfDown"] = weights.weight(modifier="muon_trig_sfDown")
-                # if tight_electrons is not None and era_key in ELECTRON_JSONS:
-                #     for comp in ["reco", "id", "trig"]:
-                #         camel = f"Electron{comp.capitalize()}Sf"
-                #         syst_weights[f"{camel}Up"] = weights.weight(modifier=f"electron_{comp}_sfUp")
-                #         syst_weights[f"{camel}Down"] = weights.weight(modifier=f"electron_{comp}_sfDown")
-                        
+            # Optional pileup uncertainty, gated like every other source:
+            # family enabled, inputs available for the era, not omitted.
+            if "Pileup" in self._producible_names(era, WEIGHT):
+                syst_weights["PileupUp"] = weights.weight(modifier="pileupUp")
+                syst_weights["PileupDown"] = weights.weight(modifier="pileupDown")
+            if "L1Prefiring" in self._producible_names(era, WEIGHT):
+                syst_weights["L1PrefiringUp"] = weights.weight(modifier="prefiringUp")
+                syst_weights["L1PrefiringDown"] = weights.weight(modifier="prefiringDown")
+
+            # Theory weights (QCD scales, parton shower): normalized per-event
+            # ratios, relative to the nominal like the DY variations below.
+            for name, (w_up, w_dn) in self._theory_variations(events, metadata, era).items():
+                syst_weights[f"{name}Up"] = syst_weights[NOMINAL] * w_up
+                syst_weights[f"{name}Down"] = syst_weights[NOMINAL] * w_dn
+
+            # DY Z-pT variations: swap the nominal reweight for the varied one.
+            if dy is not None:
+                allowed = self._producible_names(era, WEIGHT)
+                safe_nom = np.where(dy["nominal"] > 0, dy["nominal"], 1.0)
+                for name, (dy_up, dy_down) in dy["variations"].items():
+                    if name in allowed:
+                        syst_weights[f"{name}Up"] = syst_weights[NOMINAL] * (dy_up / safe_nom)
+                        syst_weights[f"{name}Down"] = syst_weights[NOMINAL] * (dy_down / safe_nom)
+
         else:  # is_data
             weights.add("data", np.ones(n, dtype=np.float32))
-            syst_weights = {"Nominal": weights.weight()}
+            syst_weights = {
+                "Nominal":  weights.weight(),
+            }
 
         return weights, syst_weights
-    
-    def _fill_resolved(self, events, output, resolved_selections, process_name, ak4_jets, tight_leptons, weights, syst_weights, metadata, is_mc):
-        """Build resolved region masks and fill histograms + cutflows."""
-        resolved_regions = {
-            'wr_ee_resolved_dy_cr': resolved_selections.all(
-                SEL_TWO_TIGHT_ELECTRONS, SEL_LEAD_TIGHT_PT60, SEL_SUBLEAD_TIGHT_PT53,
-                SEL_E_TRIGGER, SEL_MIN_TWO_AK4_JETS, SEL_DR_ALL_PAIRS_GT0P4,
-                SEL_60_MLL_150, SEL_MLLJJ_GT800, #SEL_JET_VETO_MAP,
-            ),
-            'wr_mumu_resolved_dy_cr': resolved_selections.all(
-                SEL_TWO_TIGHT_MUONS, SEL_LEAD_TIGHT_PT60, SEL_SUBLEAD_TIGHT_PT53,
-                SEL_MU_TRIGGER, SEL_MIN_TWO_AK4_JETS, SEL_DR_ALL_PAIRS_GT0P4,
-                SEL_60_MLL_150, SEL_MLLJJ_GT800, #SEL_JET_VETO_MAP,
-            ),
-            'wr_resolved_flavor_cr': resolved_selections.all(
-                SEL_TWO_TIGHT_EM, SEL_LEAD_TIGHT_PT60, SEL_SUBLEAD_TIGHT_PT53,
-                SEL_EMU_TRIGGER, SEL_MIN_TWO_AK4_JETS, SEL_DR_ALL_PAIRS_GT0P4,
-                SEL_MLL_GT400, SEL_MLLJJ_GT800, #SEL_JET_VETO_MAP,
-            ),
-            'wr_ee_resolved_sr': resolved_selections.all(
-                SEL_TWO_TIGHT_ELECTRONS, SEL_LEAD_TIGHT_PT60, SEL_SUBLEAD_TIGHT_PT53,
-                SEL_E_TRIGGER, SEL_MIN_TWO_AK4_JETS, SEL_DR_ALL_PAIRS_GT0P4,
-                SEL_MLL_GT400, SEL_MLLJJ_GT800, #SEL_JET_VETO_MAP,
-            ),
-            'wr_mumu_resolved_sr': resolved_selections.all(
-                SEL_TWO_TIGHT_MUONS, SEL_LEAD_TIGHT_PT60, SEL_SUBLEAD_TIGHT_PT53,
-                SEL_MU_TRIGGER, SEL_MIN_TWO_AK4_JETS, SEL_DR_ALL_PAIRS_GT0P4,
-                SEL_MLL_GT400, SEL_MLLJJ_GT800, #SEL_JET_VETO_MAP,
-            ),
+
+    @staticmethod
+    def _event_weight_factors(events, metadata, weights):
+        """{name: per-event array} of the factors of the base MC weight.
+
+        The ``event_weight`` term is split into the generator weight and the
+        xsec * lumi / sumw normalization; every other entry of *weights*
+        (pileup, DY Z-pT, signal k-factor) is its own factor.  The product of
+        the factors is ``weights.weight()``.
+        """
+        lumi = float(LUMIS[metadata.get("era")])
+        normalization = float(metadata.get("xsec")) * lumi * 1000.0 / float(metadata.get("genEventSumw"))
+        factors = {
+            GENWEIGHT_COMPONENT: np.asarray(events.genWeight, dtype=np.float64),
+            NORMALIZATION_COMPONENT: np.full(len(events), normalization),
         }
+        for name in weights.weightStatistics:
+            if name != "event_weight":
+                factors[name] = np.asarray(weights.partial_weight(include=[name]), dtype=np.float64)
+        return factors
 
-        # Transfer factor study: low-mass regions with mlljj < 800 GeV.
-        if self._tf_study:
-            resolved_regions['wr_ee_resolved_sr_tf_low'] = resolved_selections.all(
-                SEL_TWO_TIGHT_ELECTRONS, SEL_LEAD_TIGHT_PT60, SEL_SUBLEAD_TIGHT_PT53,
-                SEL_E_TRIGGER, SEL_MIN_TWO_AK4_JETS, SEL_DR_ALL_PAIRS_GT0P4,
-                SEL_MLL_GT400, SEL_MLLJJ_LT800, #SEL_JET_VETO_MAP,
+    # (up, down) indices in the NanoAOD 9-weight LHEScaleWeight order
+    # [muR,muF] = [0.5,0.5] [0.5,1] [0.5,2] [1,0.5] [1,1] [1,2] [2,0.5] [2,1] [2,2]
+    _SCALE_INDEX = {"ScaleMuR": (7, 1), "ScaleMuF": (5, 3), "ScaleMuRF": (8, 0)}
+    # Samples that store the variations without the nominal have 8 weights
+    # (e.g. TTLNu-1Jets; branch title: [0] MUF=0.5 MUR=0.5, [1] MUF=1 MUR=0.5,
+    # [2] MUF=2 MUR=0.5, [3] MUF=0.5 MUR=1, [4] MUF=2 MUR=1, [5] MUF=0.5 MUR=2,
+    # [6] MUF=1 MUR=2, [7] MUF=2 MUR=2), i.e. the 9-weight order without [1,1].
+    _SCALE_INDEX_8 = {"ScaleMuR": (6, 1), "ScaleMuF": (4, 3), "ScaleMuRF": (7, 0)}
+    # PSWeight order: [ISR x2, FSR x2, ISR x0.5, FSR x0.5]
+    _PS_INDEX = {"PSISR": (0, 2), "PSFSR": (1, 3)}
+
+    def _theory_variations(self, events, metadata, era):
+        """{name: (w_up, w_down)} per-event multiplicative variations for the
+        enabled theory sources.  Each weight is the generator ratio divided by
+        the dataset-level ratio from the fileset metadata (``LHEScaleSumw`` /
+        ``PSSumw`` from the skims' Runs sums), so the dataset's
+        total yield is unchanged.  Missing config ratios are errors.  A dataset
+        without the branch (pure-Pythia 8 WW/WZ/ZZ have no LHEScaleWeight) gets
+        the nominal weight with one warning per dataset.  Within a dataset, an
+        event with NO weights (one file each in 2022 ZZZ and the 22EE WR
+        MWR6000_N1500 point, see docs/skimming.md) also gets the nominal weight,
+        with a warning; any other count mismatch is an error.  Samples that
+        store 8 scale weights (no nominal, e.g. TTLNu-1Jets) use the 8-weight
+        order; the dataset ratio then has 8 entries as well."""
+        allowed = self._producible_names(era, WEIGHT)
+        out = {}
+        sample = metadata.get("sample") or metadata.get("dataset")
+        for family, index, branch, key in (("scale", self._SCALE_INDEX, "LHEScaleWeight", "LHEScaleSumw"),
+                                           ("ps", self._PS_INDEX, "PSWeight", "PSSumw")):
+            names = [n for n in index if n in allowed]
+            if not names:
+                continue
+            if branch not in events.fields:
+                # A sample generated without that step (pure Pythia 8 dibosons
+                # have no LHE scale weights) carries no such variation: fill it
+                # with the nominal weight so the group's varied histogram keeps
+                # the sample, and say so loudly, once per dataset.
+                key_w = f"theory_nominal::{family}::{sample}"
+                if key_w not in _WARN_ONCE_ANALYZER:
+                    _WARN_ONCE_ANALYZER.add(key_w)
+                    logger.warning("--systs %s: dataset '%s' has no %s branch; its %s variations "
+                                   "are filled with the NOMINAL weight (no theory uncertainty "
+                                   "defined for this sample).", family, sample, branch, "/".join(names))
+                ones = np.ones(len(events), dtype=np.float64)
+                for name in names:
+                    out[name] = (ones, ones)
+                continue
+            ratios = metadata.get(key)
+            n_allowed = (9, 8) if family == "scale" else (4,)
+            if not ratios or len(ratios) not in n_allowed:
+                raise ValueError(
+                    f"--systs {family}: metadata of '{sample}' has no "
+                    f"{' or '.join(map(str, n_allowed))}-entry '{key}' (found "
+                    f"{len(ratios) if ratios else 0}). Regenerate the fileset from skims that carry "
+                    "the per-dataset weighted means (bin/skim.py fileset); an unskimmed fileset gets them from "
+                    "bin/skim.py unskimmed-fileset --runs-sums.")
+            n_exp = len(ratios)
+            if family == "scale" and n_exp == 8:
+                index = self._SCALE_INDEX_8
+            counts = ak.to_numpy(ak.num(events[branch]))
+            if len(counts) and not np.all((counts == n_exp) | (counts == 0)):
+                raise ValueError(
+                    f"--systs {family}: '{sample}' has {sorted(set(counts.tolist()))} {branch} "
+                    f"entries per event, expected {n_exp}.")
+            # Events with NO weights at all come from a production file written without
+            # them (one file each in 2022 ZZZ and the 22EE WR MWR6000_N1500 point; see
+            # docs/skimming.md "Known input defects"). They get the nominal weight (factor
+            # exactly 1): the dataset-level ratio in the metadata is computed from the
+            # files that do have the weights, so the total yield stays unchanged.
+            missing = counts == 0
+            if missing.any():
+                key_w = f"theory_partial::{family}::{sample}"
+                if key_w not in _WARN_ONCE_ANALYZER:
+                    _WARN_ONCE_ANALYZER.add(key_w)
+                    logger.warning("--systs %s: %d of %d events of '%s' in this chunk have no %s; "
+                                   "their %s variations use the NOMINAL weight (see docs/skimming.md, "
+                                   "\"Known input defects\").", family, int(missing.sum()), len(counts),
+                                   sample, branch, "/".join(names))
+            w = ak.to_numpy(ak.fill_none(ak.pad_none(events[branch], n_exp, clip=True), 1.0))
+            r = np.asarray(ratios, dtype=np.float64)
+            for name in names:
+                iu, idn = index[name]
+                up, down = w[:, iu] / r[iu], w[:, idn] / r[idn]
+                if missing.any():
+                    up = np.where(missing, 1.0, up)
+                    down = np.where(missing, 1.0, down)
+                out[name] = (up, down)
+        return out
+
+    def _pdf_members(self, events, metadata, era, is_mc):
+        """``(lhaid, PdfMembers)`` of this chunk for the ``pdf`` family.
+
+        ``(None, None)`` when the family is off or for data; ``(NO_PDF, None)``
+        for a sample generated without LHEPdfWeight (pure Pythia 8 WW/WZ/ZZ),
+        which then contributes no members (with a warning).  The sample's set
+        comes from the era's pdf_sets table.
+        """
+        names = [n for n in (PDF_SOURCE, ALPHAS_SOURCE) if n in self._producible_names(era, MEMBERS)]
+        if not is_mc or not names:
+            return None, None
+        sample = metadata.get("sample") or metadata.get("dataset")
+        lhaid = sample_lhaid(era, sample)
+        has_branch = "LHEPdfWeight" in events.fields
+        if lhaid is None:
+            if has_branch and len(events) and ak.any(ak.num(events.LHEPdfWeight) > 0):
+                raise ValueError(f"--systs pdf: '{sample}' has LHEPdfWeight but the {era} pdf_sets "
+                                 "table lists no PDF set for it; rerun scripts/pdf_sets.py")
+            key = f"pdf_none::{sample}"
+            if key not in _WARN_ONCE_ANALYZER:
+                _WARN_ONCE_ANALYZER.add(key)
+                logger.warning("--systs pdf: dataset '%s' has no LHEPdfWeight; it contributes no PDF "
+                               "members (no PDF uncertainty defined for this sample).", sample)
+            return NO_PDF, None
+        if not has_branch:
+            raise ValueError(f"--systs pdf: '{sample}' (LHA {lhaid}) has no LHEPdfWeight branch")
+        ratios = metadata.get("LHEPdfSumw")
+        if not ratios:
+            raise ValueError(
+                f"--systs pdf: metadata of '{sample}' has no LHEPdfSumw. Regenerate the fileset from "
+                "skims that carry the per-dataset weighted means (bin/skim.py fileset); an unskimmed fileset "
+                "gets them from bin/skim.py unskimmed-fileset --runs-sums.")
+        pdfset = pdf_set(lhaid)
+        members = PdfMembers(events.LHEPdfWeight, ratios, pdfset)
+        if members.n_missing:
+            key = f"pdf_partial::{sample}"
+            if key not in _WARN_ONCE_ANALYZER:
+                _WARN_ONCE_ANALYZER.add(key)
+                logger.warning("--systs pdf: %d of %d events of '%s' in this chunk have no LHEPdfWeight; "
+                               "they enter every member with the nominal weight.",
+                               members.n_missing, len(events), sample)
+        if ALPHAS_SOURCE in names and not pdfset.alphas_members:
+            key = f"pdf_no_alphas::{sample}"
+            if key not in _WARN_ONCE_ANALYZER:
+                _WARN_ONCE_ANALYZER.add(key)
+                logger.warning("--systs pdf: set %s of '%s' has no alpha_s members; no alpha_s "
+                               "shift for this sample.", pdfset.name, sample)
+        return str(lhaid), members
+
+    def _dy_reshape_for_region(self, syst_weights, kind, jet_pt, era, is_dy, is_mc,
+                               *, factors=None):
+        """Multiply the DY reshape ratio (and its variations) into region weights.
+
+        *kind* is ``"resolved"`` or ``"boosted"``, *jet_pt* the per-event
+        leading AK4 pT or AK8-candidate pT the ratio is binned in.  *is_dy*
+        is ``_dy_reweight_target(metadata)``: only the DY sample the payload
+        was derived for is reshaped; other MC receives the identity so the
+        variation labels still exist for coverage.  Returns *syst_weights*
+        unchanged when the era has no payload or the reshape is disabled.
+        *factors*, when given, receives the nominal ratio as ``"dy_reshape"``.
+        """
+        if not isinstance(is_dy, (bool, np.bool_)):
+            raise TypeError(f"is_dy must be a bool (from _dy_reweight_target), got {is_dy!r}")
+        if not is_mc or not self._dy_reshape:
+            return syst_weights
+        rw = dy_reshape_weight(jet_pt, era, kind, is_dy=bool(is_dy))
+        if rw is None:
+            return syst_weights
+        nom = rw["nominal"]
+        if factors is not None:
+            factors["dy_reshape"] = np.asarray(nom, dtype=np.float64)
+        result = {k: v * nom for k, v in syst_weights.items()}
+        if NOMINAL in syst_weights:
+            allowed = self._producible_names(era, WEIGHT)
+            safe_nom = np.where(nom > 0, nom, 1.0)
+            for name, (up, down) in rw["variations"].items():
+                if name in allowed:
+                    result[f"{name}Up"] = result[NOMINAL] * (up / safe_nom)
+                    result[f"{name}Down"] = result[NOMINAL] * (down / safe_nom)
+        return result
+
+    @staticmethod
+    def _dy_reweight_target(metadata):
+        """Whether this dataset is the DY sample its era's Z-pT reweight and reshape
+        were derived for (config.yaml ``dy_reweight_datasets``, matched against the
+        dataset name).  Any other dataset, including other DY samples of the era
+        (NLO, LO inclusive, ...), gets the identity: an NLO/LO correction must
+        never be applied to an NLO sample.
+        """
+        if metadata.get("physics_group") != DY_PROCESS_GROUP:
+            return False
+        era = metadata.get("era")
+        pattern = DY_REWEIGHT_DATASETS.get(era)
+        dataset = str(metadata.get("sample") or metadata.get("dataset") or "")
+        if pattern is not None and re.search(pattern, dataset):
+            return True
+        if era in DY_ZPT_REWEIGHT_JSONS or era in DY_RESHAPE_JSONS:
+            key = f"dy_reweight_not_for_sample::{era}::{dataset}"
+            if key not in _WARN_ONCE_ANALYZER:
+                _WARN_ONCE_ANALYZER.add(key)
+                logger.warning("DY dataset %s is not the sample the %s DY Z-pT reweight / reshape "
+                               "were derived for (%r): not reweighted.", dataset, era, pattern)
+        return False
+
+    def _mass_point_key(self, metadata):
+        """``WR<m>_N<m>`` for a signal dataset, from its name or ``--mass``."""
+        for name in (metadata.get("dataset"), metadata.get("sample"), self._signal_sample):
+            key = mass_point_key(name)
+            if key is not None:
+                return key
+        return None
+
+    @staticmethod
+    def _region_trigger(region):
+        """Return which single-lepton trigger selects *region*: ``"e"`` or ``"mu"``.
+
+        Mirrors the region definitions in ``_fill_resolved`` / ``_fill_boosted``:
+        the ee regions and the boosted e+mu-jet flavor CR (leading electron)
+        are selected by the electron triggers; the mumu regions, the resolved
+        flavor CR, and the boosted mu+e-jet flavor CR by the muon triggers.
+        """
+        if "ee" in region or "emu" in region:
+            return "e"
+        return "mu"
+
+    @staticmethod
+    def _jet_lepton_flavor(region):
+        """Flavour of the lepton inside the AK8 jet for a boosted SR / flavour-CR region.
+
+        Same-flavour regions carry the leading lepton's flavour in the jet;
+        the flavour CRs are named lead-then-jet (``emu``: leading electron,
+        muon in the jet).  Returns ``None`` for regions without an LSF jet.
+        """
+        if "boosted" not in region or "dy_cr" in region or region.endswith("_nolsf"):
+            return None   # the _nolsf variants have no LSF requirement, so no LSF SF
+        if "emu" in region:
+            return "muon"
+        if "mue" in region:
+            return "electron"
+        if "mumu" in region:
+            return "muon"
+        if "ee" in region:
+            return "electron"
+        return None
+
+    def _lepton_sfs_for_region(self, region, syst_weights, era, tight_muons, tight_electrons,
+                              loose_muons=None, loose_electrons=None, *, is_mc, factors=None):
+        """Multiply per-region lepton SFs into MC base syst_weights.
+
+        Data keeps its base weights, without efficiency SFs or SF variations.
+
+        Computes only the SFs relevant for each region:
+          - 'ee' regions  → electron RECO + HEEP ID + electron trigger SFs
+          - 'mumu' regions → muon RECO + ID + ISO + muon trigger SFs
+          - flavor CRs → electron RECO + ID and muon RECO + ID + ISO SFs, plus
+            the trigger SF of whichever single-lepton trigger selects the
+            region (see ``_region_trigger``)
+          - boosted regions additionally get loose muon RECO + ID SFs (no ISO)
+            and loose electron RECO SFs
+          - boosted SR / flavour-CR regions get the flat LSF SF of the
+            lepton-in-jet flavour when the era has one configured
+
+        Per-component up/down variations are added to the returned dict for
+        every component whose systematic source is enabled and producible
+        (the ``sf`` family for the lepton components, ``lsf`` for the LSF SF).
+
+        *factors*, when given, receives each component's nominal SF under its
+        label (MC only).
+
+        Returns a new syst_weights dict, with lepton SFs multiplied in for MC.
+        """
+        if not is_mc:
+            return dict(syst_weights)
+
+        first_key = next(iter(syst_weights))
+        n = len(syst_weights[first_key])
+
+        # Determine which lepton SFs to apply based on region name.
+        apply_muon = "mumu" in region or "flavor_cr" in region or "mue" in region or "emu" in region
+        apply_electron = "ee" in region or "flavor_cr" in region or "mue" in region or "emu" in region
+        trigger = self._region_trigger(region)
+        apply_muon_trig = apply_muon and trigger == "mu"
+        apply_electron_trig = apply_electron and trigger == "e"
+
+        # Collect all SF components as {label: (nom, up, down)}.
+        components = {}
+
+        # Tight muon RECO, ID, ISO SFs.
+        if apply_muon and tight_muons is not None and era in MUON_JSONS:
+            muon_sfs = muon_sf(tight_muons, era)
+            for comp, vals in muon_sfs.items():
+                components[f"Muon{comp.capitalize()}Sf"] = vals
+
+            if apply_muon_trig:
+                components["MuonTrigSf"] = muon_trigger_sf(tight_muons, era)
+
+        # Loose muon RECO + ID SFs (no ISO, no trigger).
+        if apply_muon and loose_muons is not None and era in MUON_JSONS:
+            loose_sfs = muon_sf_loose(loose_muons, era)
+            for comp, vals in loose_sfs.items():
+                components[f"LooseMuon{comp.capitalize()}Sf"] = vals
+
+        # Loose electron RECO SF.
+        if apply_electron and loose_electrons is not None and era in ELECTRON_JSONS:
+            components["LooseElectronRecoSf"] = electron_reco_sf(loose_electrons, era)
+
+        # Electron RECO + HEEP ID SFs, plus trigger SF where the electron
+        # triggers select the region.
+        if apply_electron and tight_electrons is not None and era in ELECTRON_JSONS:
+            components["ElectronRecoSf"] = electron_reco_sf(tight_electrons, era)
+            components["ElectronIdSf"] = electron_id_sf(tight_electrons, era)
+
+            if apply_electron_trig:
+                components["ElectronTrigSf"] = electron_trigger_sf(tight_electrons, era)
+
+        # LSF scale factor (boosted SR / flavour CR only; era-gated).
+        jet_flavor = self._jet_lepton_flavor(region)
+        if jet_flavor is not None:
+            lsf = lsf_sf(era, jet_flavor, n)
+            if lsf is not None:
+                components["LsfSf"] = lsf
+
+        # Build combined nominal SF.
+        sf_nom = np.ones(n, dtype=np.float64)
+        for label, (comp_nom, _comp_up, _comp_down) in components.items():
+            sf_nom *= comp_nom
+            if factors is not None:
+                factors[label] = np.asarray(comp_nom, dtype=np.float64)
+
+        result = {k: v * sf_nom for k, v in syst_weights.items()}
+
+        # Add per-component up/down variations (only for nominal pass), and
+        # only for components whose inputs exist for this era and that were
+        # not explicitly omitted.  An identity SF from a missing payload must
+        # not turn into a "produced" variation.
+        allowed = self._producible_names(era, WEIGHT)
+        if "Nominal" in syst_weights and len(components) > 0:
+            for vary_label, (vary_nom, vary_up, vary_down) in components.items():
+                if vary_label not in allowed:
+                    continue
+                # Ratio to swap nominal → varied for this component.
+                safe_nom = np.where(vary_nom > 0, vary_nom, 1.0)
+                ratio_up = vary_up / safe_nom
+                ratio_down = vary_down / safe_nom
+                result[f"{vary_label}Up"] = result["Nominal"] * ratio_up
+                result[f"{vary_label}Down"] = result["Nominal"] * ratio_down
+
+        return result
+
+    @staticmethod
+    def _require_boosted_inputs(events):
+        """Raise unless the branches the boosted selection needs are present."""
+        fatjet = getattr(events, "FatJet", None)
+        if fatjet is None:
+            raise RuntimeError(
+                "Boosted regions were requested but the input has no FatJet collection. "
+                "Run with --region resolved or use an input that keeps FatJet."
             )
-            resolved_regions['wr_mumu_resolved_sr_tf_low'] = resolved_selections.all(
-                SEL_TWO_TIGHT_MUONS, SEL_LEAD_TIGHT_PT60, SEL_SUBLEAD_TIGHT_PT53,
-                SEL_MU_TRIGGER, SEL_MIN_TWO_AK4_JETS, SEL_DR_ALL_PAIRS_GT0P4,
-                SEL_MLL_GT400, SEL_MLLJJ_LT800, #SEL_JET_VETO_MAP,
-            )
-            resolved_regions['wr_resolved_flavor_cr_tf_low'] = resolved_selections.all(
-                SEL_TWO_TIGHT_EM, SEL_LEAD_TIGHT_PT60, SEL_SUBLEAD_TIGHT_PT53,
-                SEL_EMU_TRIGGER, SEL_MIN_TWO_AK4_JETS, SEL_DR_ALL_PAIRS_GT0P4,
-                SEL_MLL_GT400, SEL_MLLJJ_LT800, #SEL_JET_VETO_MAP,
+        if "lsf3" not in getattr(fatjet, "fields", []):
+            raise RuntimeError(
+                "Boosted regions were requested but FatJet has no 'lsf3' field. "
+                "Run with --region resolved or use an input that keeps FatJet_lsf3."
             )
 
-        for region, cut in resolved_regions.items():
-            ev_cut = events[cut]
-            jets_cut = ak4_jets[cut]
-            lep_cut = tight_leptons[cut] 
-            muons_cut = lep_cut[lep_cut.flavor == "muon"]
-            electrons_cut = lep_cut[lep_cut.flavor == "electron"]
-
-            # 3. Build weights for ONLY the events that pass this region
-            w, syst_w = self.build_event_weights(
-                ev_cut, metadata, is_mc, 
-                tight_muons=muons_cut, tight_electrons=electrons_cut
+    def _producible_sources(self, era, kind):
+        """Enabled sources of *kind* with inputs for *era*, minus omissions (cached)."""
+        key = (era, kind)
+        if key not in self._sources_by_era:
+            self._sources_by_era[key] = producible(
+                era, self._enabled_systs, omitted=self._omit_systs, kinds=(kind,),
             )
-            # 4. Fill Histograms (Pass a mask of 'True' since arrays are already sliced)
-            all_true = np.ones(len(ev_cut), dtype=bool)
-            fill_resolved_histograms(output, region, all_true, process_name, jets_cut, lep_cut, w, syst_w)
-            del ev_cut, jets_cut, lep_cut, muons_cut, electrons_cut, w, syst_w, all_true
-            gc.collect()
-            #fill_resolved_histograms(output, region, cuts, process_name, ak4_jets, tight_leptons, weights, syst_weights)
+        return self._sources_by_era[key]
 
-        fill_cutflows(output, resolved_selections, weights)
+    def _producible_names(self, era, kind):
+        return {src.name for src in self._producible_sources(era, kind)}
 
-    def _fill_boosted(self, events,output, boosted_payload, process_name, weights, syst_weights, metadata, is_mc):#, jet_veto_pass):
-        """Unpack boosted payload, build region masks, and fill histograms."""
-        boosted_sel, tight_lep, AK8_cand_dy, DY_loose_lep, AK8_cand, of_candidate, sf_candidate = boosted_payload
-        
-        # Fill boosted cutflows
-        fill_boosted_cutflows(output, boosted_sel, weights)
+    def _plan_shape_variations(self, events, era):
+        """Decide, per enabled shape label, how this chunk covers it.
 
-        boosted_regions = {
-            'wr_mumu_boosted_dy_cr': boosted_sel.all(
-                SEL_BOOSTEDTAG, SEL_LEAD_TIGHT_PT60_BOOSTED, SEL_DYCR_MASK,
-                SEL_ATLEAST1AK8_DPHI_GT2, SEL_MUMU_DYCR, #SEL_JET_VETO_MAP,
-            ),
-            'wr_mumu_boosted_sr': boosted_sel.all(
-                SEL_BOOSTEDTAG, SEL_LEAD_TIGHT_PT60_BOOSTED, SEL_MUMU_SR, SEL_AK8JETS_WITH_LSF,
-                #SEL_JET_VETO_MAP,
-            ),
-            'wr_ee_boosted_dy_cr': boosted_sel.all(
-                SEL_BOOSTEDTAG, SEL_LEAD_TIGHT_PT60_BOOSTED, SEL_DYCR_MASK,
-                SEL_ATLEAST1AK8_DPHI_GT2, SEL_EE_DYCR, #SEL_JET_VETO_MAP,
-            ),
-            'wr_ee_boosted_sr': boosted_sel.all(
-                SEL_BOOSTEDTAG, SEL_LEAD_TIGHT_PT60_BOOSTED, SEL_EE_SR, SEL_AK8JETS_WITH_LSF,
-                #SEL_JET_VETO_MAP,
-            ),
-            'wr_emu_boosted_flavor_cr': boosted_sel.all(
-                SEL_BOOSTEDTAG, SEL_LEAD_TIGHT_PT60_BOOSTED, SEL_EMU_CR, SEL_AK8JETS_WITH_LSF,
-                #SEL_JET_VETO_MAP,
-            ),
-            'wr_mue_boosted_flavor_cr': boosted_sel.all(
-                SEL_BOOSTEDTAG, SEL_LEAD_TIGHT_PT60_BOOSTED, SEL_MUE_CR, SEL_AK8JETS_WITH_LSF,
-                #SEL_JET_VETO_MAP,
-            ),
-        }
-        for region, cut in boosted_regions.items():
-            ev_cut = events[cut]
-            t_lep_cut = tight_lep[cut]
-            
-            # Select the correct loose lepton / AK8 based on the region
-            if "dy_cr" in region:
-                ak8_cut, l_lep_cut = AK8_cand_dy[cut], DY_loose_lep[cut]
-            elif "flavor_cr" in region:
-                ak8_cut, l_lep_cut = AK8_cand[cut], of_candidate[cut]
-            else:
-                ak8_cut, l_lep_cut = AK8_cand[cut], sf_candidate[cut]
+        Returns ``(passes, nominal_aliases)``:
+          - ``passes``: ``(label, source, direction)`` triples whose shifted
+            fields exist on the affected collections; each gets its own
+            selection + fill pass.
+          - ``nominal_aliases``: labels whose affected collections are empty
+            in this chunk.  The variation cannot change anything here, so the
+            chunk's nominal is filled under the label and counts as evaluated.
 
-            # Format for the SF evaluators (wrap in length-1 lists)
-            t_lep_list = ak.singletons(t_lep_cut)
-            l_lep_list = ak.singletons(l_lep_cut)
-            b_t_mu = t_lep_list[t_lep_list.flavor == "muon"]
-            b_t_e  = t_lep_list[t_lep_list.flavor == "electron"]
-            b_l_mu = l_lep_list[l_lep_list.flavor == "muon"]
-            b_l_e  = l_lep_list[l_lep_list.flavor == "electron"]
-            w, syst_w = self.build_event_weights(
-                ev_cut, metadata, is_mc, 
-                tight_muons=b_t_mu, tight_electrons=b_t_e,
-                loose_muons=b_l_mu, loose_electrons=b_l_e
-            )
-
-            all_true = np.ones(len(ev_cut), dtype=bool)
-            fill_boosted_histograms(output, region, all_true, process_name, t_lep_cut, ak8_cut, l_lep_cut, w, syst_w)
-            del ev_cut, t_lep_cut,l_lep_list, l_lep_cut,t_lep_list,b_t_mu,b_t_e,b_l_mu,b_l_e, all_true
-            gc.collect()
-            # if "dy_cr" in region:
-            #     fill_boosted_histograms(output, region, cuts, process_name, tight_lep, AK8_cand_dy, DY_loose_lep, weights, syst_weights)
-            # elif "flavor_cr" in region:
-            #     fill_boosted_histograms(output, region, cuts, process_name, tight_lep, AK8_cand, of_candidate, weights, syst_weights)
-            # else:
-            #     fill_boosted_histograms(output, region, cuts, process_name, tight_lep, AK8_cand, sf_candidate, weights, syst_weights)
-
-        # Transfer factor study: boosted low-mass regions with mlj < 800 GeV.
-        if self._tf_study:
-            tf_boosted_regions = {
-                'wr_mumu_boosted_sr_tf_low': boosted_sel.all(
-                    SEL_BOOSTEDTAG, SEL_LEAD_TIGHT_PT60_BOOSTED, "mumu_sr_tf_low",
-                    SEL_AK8JETS_WITH_LSF, #SEL_JET_VETO_MAP,
-                ),
-                'wr_ee_boosted_sr_tf_low': boosted_sel.all(
-                    SEL_BOOSTEDTAG, SEL_LEAD_TIGHT_PT60_BOOSTED, "ee_sr_tf_low",
-                    SEL_AK8JETS_WITH_LSF, #SEL_JET_VETO_MAP,
-                ),
-                'wr_emu_boosted_flavor_cr_tf_low': boosted_sel.all(
-                    SEL_BOOSTEDTAG, SEL_LEAD_TIGHT_PT60_BOOSTED, "emu_cr_tf_low",
-                    SEL_AK8JETS_WITH_LSF, #SEL_JET_VETO_MAP,
-                ),
-                'wr_mue_boosted_flavor_cr_tf_low': boosted_sel.all(
-                    SEL_BOOSTEDTAG, SEL_LEAD_TIGHT_PT60_BOOSTED, "mue_cr_tf_low",
-                    SEL_AK8JETS_WITH_LSF, #SEL_JET_VETO_MAP,
-                ),
-            }
-            for region, cuts in tf_boosted_regions.items():
-                if "flavor_cr" in region:
-                    fill_boosted_histograms(output, region, cuts, process_name, tight_lep, AK8_cand, of_candidate, weights, syst_weights)
+        A label whose fields are missing while affected objects *are* present
+        means the correction inputs were unavailable or the correction
+        failed.  That is an error, never a silent skip.
+        """
+        passes, nominal_aliases = [], []
+        for src in self._producible_sources(era, SHAPE):
+            for direction in DIRECTIONS:
+                label = src.label(direction)
+                required = src.required_fields(direction)
+                # Every non-empty affected collection must carry the shifted
+                # fields; an empty collection has nothing to shift.
+                populated, incomplete = [], []
+                for name in src.objects:
+                    coll = getattr(events, name, None)
+                    if coll is None or int(ak.sum(ak.num(coll))) == 0:
+                        continue
+                    populated.append(name)
+                    missing = [f for f in required if f not in coll.fields]
+                    if missing:
+                        incomplete.append(f"{name} lacks {missing}")
+                if incomplete:
+                    raise RuntimeError(
+                        f"Systematic '{label}' was requested for era '{era}' but this chunk has "
+                        f"affected objects without shifted kinematics ({'; '.join(incomplete)}): "
+                        "correction inputs are unavailable or the correction failed. Refusing to "
+                        "produce an incomplete variation."
+                    )
+                if populated:
+                    passes.append((label, src, direction))
                 else:
-                    fill_boosted_histograms(output, region, cuts, process_name, tight_lep, AK8_cand, sf_candidate, weights, syst_weights)
+                    nominal_aliases.append(label)
+        return passes, nominal_aliases
+
+    @staticmethod
+    def _apply_shape_variation(events, source, direction):
+        """Return events with shifted kinematics for shape *source*.
+
+        Every ``pt``/``mass``/``msoftdrop`` variation the collection carries
+        for the source is swapped in: jets swap pt and mass (and the AK8
+        soft-drop mass where the subjet recipe moved it), leptons pt, the jet
+        mass sources m_SD only.  Uses ``ak.with_field`` so the original events
+        are not mutated.
+        """
+        primary = source.variation_field(direction)
+        suffix = primary.split("_", 1)[1]
+        for coll_name in source.objects:
+            coll = getattr(events, coll_name, None)
+            if coll is None or primary not in coll.fields:
+                continue
+            for kin in ("pt", "mass", "msoftdrop"):
+                if f"{kin}_{suffix}" in coll.fields:
+                    coll = ak.with_field(coll, coll[f"{kin}_{suffix}"], kin)
+            if isinstance(events, ak.Array):
+                events = ak.with_field(events, coll, coll_name)
+            else:
+                # Plain container of collections (test doubles): shallow copy.
+                events = copy.copy(events)
+                setattr(events, coll_name, coll)
+        return events
+
+    def _run_shape_systematic(self, events, output, metadata, is_mc, syst_label, triggers):
+        """Re-run selection and histogram filling for a single shape variation.
+
+        ``events`` should already have modified kinematics via
+        ``_apply_shape_variation``.  Only the ``syst_label`` entry is produced
+        (no SF up/down crossing).  Every region is filled: a lepton shift can
+        change the extra-lepton veto of the other flavor's regions, so no
+        region is assumed unaffected here.
+
+        Returns ``{region: {syst_label}}`` for the regions that were filled.
+        """
+        mc_campaign = metadata.get("era")
+        process_name = metadata.get("physics_group")
+
+        tight_leptons, loose_leptons, lepton_masks = self.select_leptons(events)
+        ak4_jets, _ak8_jets, jet_masks = self.select_jets(events, mc_campaign)
+
+        resolved_selections = None
+        if self._region in ("resolved", "both"):
+            resolved_selections = self.resolved_selections(
+                tight_leptons, ak4_jets,
+                lepton_masks=lepton_masks, jet_masks=jet_masks, triggers=triggers,
+                era=mc_campaign,
+            )
+
+        boosted_payload = None
+        if self._region in ("boosted", "both"):
+            # A failure here would silently drop the boosted regions from
+            # this variation only; let it propagate.
+            self._require_boosted_inputs(events)
+            boosted_payload = self.boosted_selections(events, mc_campaign, triggers=triggers)
+
+        tight_electrons = events.Electron[lepton_masks["ele_pteta"] & lepton_masks["ele_id"]]
+        tight_muons = events.Muon[lepton_masks["mu_pteta"] & lepton_masks["mu_id"]]
+        weights, _ = self.build_event_weights(events, metadata, is_mc)
+        era = mc_campaign
+
+        # Single-entry syst_weights — lepton SFs are multiplied in by
+        # _lepton_sfs_for_region but SF up/down variants are skipped
+        # because "Nominal" is absent from the dict.
+        syst_weights = {syst_label: weights.weight()}
+
+        coverage = {}
+        if resolved_selections is not None:
+            coverage.update(self._fill_resolved(
+                output, resolved_selections, process_name, ak4_jets, tight_leptons,
+                weights, syst_weights, era, tight_muons, tight_electrons,
+                is_mc=is_mc, skip_cutflows=True, dy_target=self._dy_reweight_target(metadata),
+                event_values=self._event_values(events),
+            ))
+
+        if boosted_payload is not None:
+            coverage.update(self._fill_boosted(
+                output, boosted_payload, process_name, weights, syst_weights,
+                era, is_mc=is_mc, skip_cutflows=True, dy_target=self._dy_reweight_target(metadata),
+                event_values=self._event_values(events),
+            ))
+        return coverage
+
+    def _fill_resolved(self, output, resolved_selections, process_name, ak4_jets, tight_leptons,
+                       weights, syst_weights, era, tight_muons, tight_electrons,
+                       *, is_mc, skip_cutflows=False, event_lists=None, event_weights=None,
+                       weight_factors=None, dy_target=False, pdf=None, channel_masks=None, event_values=None):
+        """Build resolved region masks and fill histograms + cutflows.
+
+        Regions (and any enabled variants) come from ``wrcoffea.regions``;
+        blinded data skips the signal regions and truncates its cutflows.
+        *event_weights*, when given, receives each region's nominal weight
+        distribution and, with *weight_factors* (the base-weight factors from
+        ``_event_weight_factors``), its per-factor distributions.
+        Returns ``{region: set(labels filled)}``.
+        """
+        blind = self._blind and not is_mc
+        resolved_regions = build_regions(RESOLVED_REGIONS, resolved_selections, self._region_variants,
+                                         blind=blind)
+        # Leading AK4 jet pT for the DY reshape (0 where the event has no jet;
+        # such events never enter a resolved region).
+        lead_ak4_pt = np.asarray(ak.fill_none(ak.pad_none(ak4_jets, 1)[:, 0].pt, 0.0), dtype=np.float64)
+
+        coverage = {}
+        # The lepton SFs of the regions the cutflow chains end in, for their last row (no DY reshape).
+        finals = CUTFLOW_FINAL_REGIONS["resolved"]
+        base_nominal = None if skip_cutflows else syst_weights[NOMINAL]   # shape passes: no cutflows
+        sf_factors = {}
+        for region, cuts in resolved_regions.items():
+            factors = dict(weight_factors) if weight_factors is not None else None
+            region_syst = self._lepton_sfs_for_region(
+                region, syst_weights, era, tight_muons, tight_electrons, is_mc=is_mc,
+                factors=factors,
+            )
+            if not skip_cutflows and region in finals.values():
+                sf_factors[region] = _sf_ratio(region_syst[NOMINAL], base_nominal)
+            region_syst = self._dy_reshape_for_region(
+                region_syst, "resolved", lead_ak4_pt, era, dy_target, is_mc, factors=factors,
+            )
+            coverage[region] = fill_resolved_histograms(
+                output, region, cuts, process_name, ak4_jets, tight_leptons, weights, region_syst,
+                syst_observables=self._syst_observables, event_lists=event_lists, pdf=pdf,
+                event_values=event_values,
+            )
+            if event_weights is not None:
+                fill_event_weights(event_weights, region, cuts, region_syst[NOMINAL], factors)
+
+        if not skip_cutflows:
+            fill_cutflows(output, resolved_selections, weights, blind=blind,
+                          sf_factors={f: sf_factors[r] for f, r in finals.items() if r in sf_factors},
+                          channel_masks=channel_masks)
+        return coverage
+
+    @staticmethod
+    def _event_values(events):
+        """Per-event quantities of the event-level histograms (histograms.EVENT_HIST_SPECS), keyed by
+        histogram name: the number of good primary vertices (data vs MC check of the pileup weight)."""
+        npv = getattr(getattr(events, "PV", None), "npvsGood", None)
+        if npv is None:
+            raise KeyError("PV_npvsGood is missing from the input; the npv_good histogram needs it")
+        return {"npv_good": np.asarray(ak.to_numpy(npv), dtype=np.float64)}
+
+    @staticmethod
+    def _candidates_by_flavor(candidate):
+        """Split a per-event optional lepton candidate into (muons, electrons).
+
+        Each output is a jagged collection with 0 or 1 entries per event, so
+        it can be fed to the per-object SF functions exactly like a filtered
+        NanoAOD collection.  Events where the candidate is None contribute an
+        empty list to both outputs.
+        """
+        col = ak.singletons(candidate)
+        pdg = abs(col.pdgId)
+        return col[pdg == 13], col[pdg == 11]
+
+    def _fill_boosted(self, output, boosted_payload, process_name, weights, syst_weights,
+                      era, *, is_mc, skip_cutflows=False, event_lists=None, event_weights=None,
+                      weight_factors=None, dy_target=False, pdf=None, channel_masks=None, event_values=None):
+        """Unpack boosted payload, build region masks, and fill histograms.
+
+        Returns ``{region: set(labels filled)}``.  As in ``_fill_resolved``,
+        blinded data skips the signal regions and truncates its cutflows, and
+        *event_weights*, when given, receives the nominal weight distributions
+        (per factor too, with *weight_factors*).
+
+        Lepton SFs are evaluated on the two objects each region is built from:
+        the leading tight lepton gets the tight SFs (and the trigger SF), and
+        the region's sub-leading candidate (DY partner, same-flavor lepton in
+        the AK8 jet, or opposite-flavor lepton in the AK8 jet) gets the loose
+        SFs.  This matches the objects used to fill the histograms.
+        """
+        (boosted_sel, tight_lep, AK8_cand_dy, DY_loose_lep, AK8_cand, of_candidate, sf_candidate,
+         nolsf) = boosted_payload
+        blind = self._blind and not is_mc
+
+        lead_mu, lead_e = self._candidates_by_flavor(tight_lep)
+        sublead_by_kind = {
+            "dy_cr": self._candidates_by_flavor(DY_loose_lep),
+            "flavor_cr": self._candidates_by_flavor(of_candidate),
+            "sr": self._candidates_by_flavor(sf_candidate),
+        }
+        if nolsf is not None:
+            sublead_by_kind["flavor_cr_nolsf"] = self._candidates_by_flavor(nolsf["of_candidate"])
+            sublead_by_kind["sr_nolsf"] = self._candidates_by_flavor(nolsf["sf_candidate"])
+
+        def _region_sfs(region, factors):
+            kind = "dy_cr" if "dy_cr" in region else ("flavor_cr" if "flavor_cr" in region else "sr")
+            if region.endswith("_nolsf"):
+                kind += "_nolsf"
+            sub_mu, sub_e = sublead_by_kind[kind]
+            return self._lepton_sfs_for_region(
+                region, syst_weights, era, lead_mu, lead_e,
+                loose_muons=sub_mu, loose_electrons=sub_e, is_mc=is_mc, factors=factors,
+            )
+
+        boosted_regions = build_regions(BOOSTED_REGIONS, boosted_sel, self._region_variants, blind=blind)
+        coverage = {}
+        # The lepton and LSF SFs of the regions the cutflow chains end in, for their last row (no DY reshape).
+        finals = CUTFLOW_FINAL_REGIONS["boosted"]
+        base_nominal = None if skip_cutflows else syst_weights[NOMINAL]   # shape passes: no cutflows
+        sf_factors = {}
+        for region, cuts in boosted_regions.items():
+            factors = dict(weight_factors) if weight_factors is not None else None
+            region_syst = _region_sfs(region, factors)
+            if not skip_cutflows and region in finals.values():
+                sf_factors[region] = _sf_ratio(region_syst[NOMINAL], base_nominal)
+            if "dy_cr" in region:
+                sublead, ak8 = DY_loose_lep, AK8_cand_dy
+            elif region.endswith("_nolsf"):
+                ak8 = nolsf["ak8"]
+                sublead = nolsf["of_candidate"] if "flavor_cr" in region else nolsf["sf_candidate"]
+            elif "flavor_cr" in region:
+                sublead, ak8 = of_candidate, AK8_cand
+            else:
+                sublead, ak8 = sf_candidate, AK8_cand
+            ak8_pt = np.asarray(ak.fill_none(ak8.pt, 0.0), dtype=np.float64)
+            region_syst = self._dy_reshape_for_region(
+                region_syst, "boosted", ak8_pt, era, dy_target, is_mc, factors=factors,
+            )
+            coverage[region] = fill_boosted_histograms(
+                output, region, cuts, process_name, tight_lep, ak8, sublead, weights, region_syst,
+                syst_observables=self._syst_observables, event_lists=event_lists, pdf=pdf,
+                event_values=event_values,
+            )
+            if event_weights is not None:
+                fill_event_weights(event_weights, region, cuts, region_syst[NOMINAL], factors)
+        if not skip_cutflows:
+            fill_boosted_cutflows(output, boosted_sel, weights, blind=blind,
+                                  sf_factors={f: sf_factors[r] for f, r in finals.items() if r in sf_factors},
+                                  channel_masks=channel_masks)
+        return coverage
 
     def process(self, events):
         """Run analysis for one NanoEvents chunk and return a dataset-nested output dict."""
@@ -1169,14 +1989,24 @@ class WrAnalysis(processor.ProcessorABC):
         datatype = (metadata.get("datatype") or "").strip().lower()
         is_mc = datatype == "mc"
         is_data = not is_mc
-        is_signal = (dataset == "Signal")
+        if is_data and not self._blind:
+            # The CLI refuses --unblind outside Run 2; direct use must not bypass that.
+            check_unblind_allowed(mc_campaign)
+
+        # Normalization includes all input MC events, including those rejected
+        # by the filters below. Preserve signed generator weights per chunk.
+        chunk_sumw = float(ak.sum(events.genWeight)) if self._compute_sumw and is_mc else None
+
         # Apply lumi mask (data only).
         events = self.apply_lumi_mask(events, mc_campaign, is_data)
-        # Apply noise filters (data and MC, not on signal )
-        events = self.apply_noise_filter(events, mc_campaign, is_signal)
+        # Apply MET noise filters (data, MC, and signal).
+        events = self.apply_noise_filter(events, mc_campaign)
         raw_pt = events.Jet.pt * (1 - events.Jet.rawFactor)
         
-        events = apply_jet_corrections(events,mc_campaign,is_mc,True)
+        # JEC/JER always; JER and JES up/down kinematics only when requested.
+        events = apply_jet_corrections(
+            events, mc_campaign, is_mc, variations=self._enabled_systs & {"jer", "jes", "jms", "jmr"},
+        )
 
         # print("--- JEC VERIFICATION (First 10 events) ---")
         #corrected_pt = events.Jet.pt
@@ -1194,9 +2024,9 @@ class WrAnalysis(processor.ProcessorABC):
 
 
         # apply jet veto
-        if mc_campaign in JME_JSONS and (not is_signal):
+        if mc_campaign in JME_JSONS:
             try:
-                ak4_id_mask = self.jetid_mask_ak4puppi(events.Jet, mc_campaign,jetid_name="AK4PUPPI_TightLeptonVeto")
+                ak4_id_mask = self.jetid_mask_ak4puppi(events.Jet, mc_campaign, jetid_name="AK4PUPPI_TightLeptonVeto")
             except AttributeError as e:
                 key = f"jetid_fallback::{mc_campaign}"
                 if key not in _WARN_ONCE:
@@ -1209,23 +2039,34 @@ class WrAnalysis(processor.ProcessorABC):
 
                 ak4_id_mask = events.Jet.jetId >= 6
         else:
-            if hasattr(events.Jet, 'isTightLeptonVeto'):
-                ak4_id_mask = events.Jet.isTightLeptonVeto
+            ak4_id_mask = ak4_tight_lepton_veto_from_bits(events.Jet, mc_campaign)
+        # Jet veto maps (JME recommendation): Run 3 rejects the whole event, Run 2
+        # drops only the vetoed jets and keeps the event.  The two runs differ on
+        # purpose; `jetveto_mode` in config.yaml picks the rule per era.
+        if jet_veto_mode(mc_campaign) == "jet":
+            keep = jet_veto_jet_mask(events, ak4_id_mask, mc_campaign)
+            jets = ak.with_field(events.Jet, keep, "passJetVeto")
+            if isinstance(events, ak.Array):
+                events = ak.with_field(events, jets, "Jet")
             else:
-                ak4_id_mask = events.Jet.jetId >= 6
-        events = jet_veto_event_mask(events,ak4_id_mask,mc_campaign)
+                # Plain container of collections (test doubles): shallow copy.
+                events = copy.copy(events)
+                events.Jet = jets
+        else:
+            veto_mask = jet_veto_event_mask(events, ak4_id_mask, mc_campaign)
+            events = events[veto_mask]
 
-        # corrected_electrons = apply_electron_scale_smearing(events, mc_campaign, is_mc)
-        # #verify_scale_smearing(events.Electron, corrected_electrons, is_mc)
+        corrected_electrons = apply_electron_scale_smearing(events, mc_campaign, is_mc)
+        #verify_scale_smearing(events.Electron, corrected_electrons, is_mc)
+        if corrected_electrons:
+            # Overwrite nominal kinematics
+            events["Electron", "pt"] = corrected_electrons["pt"]
+            events["Electron", "energyErr"] = corrected_electrons["energyErr"]
 
-        # if corrected_electrons:
-        #     events["Electron", "pt"] = corrected_electrons["pt"]
-        #     events["Electron", "energyErr"] = corrected_electrons["energyErr"]
-            
-        #     # Attach systematic variations if they exist (MC only)
-        #     for syst in ["pt_smear_up", "pt_smear_down", "pt_scale_up", "pt_scale_down"]:
-        #         if syst in corrected_electrons:
-        #             events["Electron", syst] = corrected_electrons[syst]
+            # Attach systematic variations if they exist (MC only)
+            for syst in ["pt_smear_up", "pt_smear_down", "pt_scale_up", "pt_scale_down"]:
+                if syst in corrected_electrons:
+                    events["Electron", syst] = corrected_electrons[syst]
 
         corrected_muons = apply_muon_scale_smearing(events, mc_campaign, is_mc)
         if corrected_muons:
@@ -1236,7 +2077,7 @@ class WrAnalysis(processor.ProcessorABC):
                     events["Muon", syst] = corrected_muons[syst]
         
         tight_leptons, loose_leptons, lepton_masks = self.select_leptons(events)
-        ak4_jets, ak8_jets, jet_masks = self.select_jets(events, mc_campaign, is_signal=(process_name == "Signal"))
+        ak4_jets, ak8_jets, jet_masks = self.select_jets(events, mc_campaign)
         triggers = self.build_trigger_masks(events, mc_campaign)
         
         # Resolved selections (only if requested).
@@ -1248,21 +2089,16 @@ class WrAnalysis(processor.ProcessorABC):
                 lepton_masks=lepton_masks,
                 jet_masks=jet_masks,
                 triggers=triggers,
+                era=mc_campaign,
             )
 
         # Boosted selections (skip gracefully if FatJet/lsf3 is absent).
         boosted_payload = None
         if self._region in ("boosted", "both"):
-            try:
-                has_fatjet = hasattr(events, "FatJet")
-                has_lsf3 = has_fatjet and ("lsf3" in getattr(events.FatJet, "fields", []))
-                if has_fatjet and has_lsf3:
-                    boosted_payload = self.boosted_selections(events, mc_campaign, triggers=triggers)
-                else:
-                    logger.info("Skipping boosted selections: missing FatJet/lsf3 branches")
-            except Exception as e:
-                logger.error(f"Boosted selections failed: {e}", exc_info=True)
-                raise
+            # The boosted regions are part of the requested output; a chunk
+            # that cannot build them must fail rather than silently drop them.
+            self._require_boosted_inputs(events)
+            boosted_payload = self.boosted_selections(events, mc_campaign, triggers=triggers)
 
         # Reconstruct tight lepton collections from events + masks for SF
         # evaluation.  Using short-lived NanoAOD slices (not carried from
@@ -1270,21 +2106,112 @@ class WrAnalysis(processor.ProcessorABC):
         tight_electrons = events.Electron[lepton_masks["ele_pteta"] & lepton_masks["ele_id"]]
         tight_muons = events.Muon[lepton_masks["mu_pteta"] & lepton_masks["mu_id"]]
         weights, syst_weights = self.build_event_weights(events, metadata, is_mc)
-        del tight_electrons, tight_muons
+        era = metadata.get("era")
 
-        # Fill histograms.
+        # Shape systematics whose affected collections are empty in this
+        # chunk cannot differ from nominal: fill nominal under their label so
+        # the chunk still counts as covered.  Missing fields with objects
+        # present is an error (raised inside _plan_shape_variations).
+        shape_passes, nominal_aliases = ([], [])
+        if is_mc:
+            shape_passes, nominal_aliases = self._plan_shape_variations(events, era)
+            for label in nominal_aliases:
+                syst_weights[label] = weights.weight()
+
+        # Fill histograms (and, with --save-events, the per-event SR lists).
+        event_lists = output.setdefault("event_lists", {}) if self._save_events else None
+        # Per-region distribution of the nominal MC event weight, filled in
+        # this nominal pass only (shape passes never get it), never for data.
+        # Not in compute_sumw mode: there the weights lack the 1/sumw factor
+        # that normalize_by_sumw divides out of the histogram contents later,
+        # which cannot repair a log10|w| axis.
+        event_weights = (output.setdefault("event_weights", {})
+                         if is_mc and not self._compute_sumw else None)
+        weight_factors = (self._event_weight_factors(events, metadata, weights)
+                          if event_weights is not None else None)
+        dy_target = self._dy_reweight_target(metadata)
+        # PDF members (nominal pass only): per-dataset member histograms of the
+        # fit masses, combined into PDF/AlphaS at save time.
+        pdf_lhaid, pdf_members = self._pdf_members(events, metadata, era, is_mc)
+        pdf = None
+        if pdf_members is not None:
+            pdf = (output.setdefault(MEMBERS_KEY, {}), pdf_members)
+            output[CHUNKS_KEY] = 1          # accumulates; save_hists requires == n_chunks
+        # Signal: the ee / mumu cutflow chains count only their generator flavour (issue #107).
+        channel_masks = (signal_flavour_masks(getattr(events, "LHEPart", None), len(events), dataset)
+                         if is_mc and process_name == SIGNAL_PROCESS_GROUP else None)
+        event_values = self._event_values(events)
+        coverage = {}
         if resolved_selections is not None:
-            self._fill_resolved(events, output, resolved_selections, process_name, ak4_jets, tight_leptons, weights, syst_weights,metadata, is_mc)
+            coverage.update(self._fill_resolved(
+                output, resolved_selections, process_name, ak4_jets, tight_leptons,
+                weights, syst_weights, era, tight_muons, tight_electrons, is_mc=is_mc,
+                event_lists=event_lists, event_weights=event_weights, weight_factors=weight_factors,
+                dy_target=dy_target, pdf=pdf, channel_masks=channel_masks, event_values=event_values,
+            ))
 
         if boosted_payload is not None:
-            self._fill_boosted(events, output, boosted_payload, process_name, weights, syst_weights,metadata, is_mc)#, jet_veto_pass)
+            coverage.update(self._fill_boosted(
+                output, boosted_payload, process_name, weights, syst_weights, era, is_mc=is_mc,
+                event_lists=event_lists, event_weights=event_weights, weight_factors=weight_factors,
+                dy_target=dy_target, pdf=pdf, channel_masks=channel_masks, event_values=event_values,
+            ))
+
+        # Shape systematics: re-run selections with shifted kinematics.
+        for syst_label, source, direction in shape_passes:
+            varied_events = self._apply_shape_variation(events, source, direction)
+            for region, labels in self._run_shape_systematic(
+                varied_events, output, metadata, is_mc, syst_label, triggers,
+            ).items():
+                coverage.setdefault(region, set()).update(labels)
+
+        # Coverage bookkeeping: counts accumulate across chunks by addition,
+        # so save_hists can require count == n_chunks per (region, label).
+        output["syst_coverage"] = {
+            region: {label: 1 for label in sorted(labels)}
+            for region, labels in coverage.items()
+        }
+        output["n_chunks"] = 1
+        # A DY dataset other than the one the DY payloads were derived for is "not_for_sample".
+        dy_identity = "not_for_sample" if process_name == DY_PROCESS_GROUP else "identity"
+        if not is_mc or era not in DY_ZPT_REWEIGHT_JSONS:
+            dy_zpt_status = "unconfigured"
+        elif not self._dy_zpt_reweight:
+            dy_zpt_status = "off"
+        else:
+            dy_zpt_status = "applied" if dy_target else dy_identity
+        if not is_mc or era not in DY_RESHAPE_JSONS:
+            dy_reshape_status = "unconfigured"
+        elif not self._dy_reshape:
+            dy_reshape_status = "off"
+        else:
+            dy_reshape_status = "applied" if dy_target else dy_identity
+        if not is_mc or era not in SIGNAL_KFACTOR_JSONS or process_name != SIGNAL_PROCESS_GROUP:
+            kfactor_status = "unconfigured"
+        else:
+            kfactor_status = "applied" if self._signal_kfactor else "off"
+        output["dataset_meta"] = {
+            "era": {str(era)},
+            "datatype": {"mc" if is_mc else "data"},
+            "physics_group": {str(process_name)},
+            "dy_zpt_reweight": {dy_zpt_status},
+            "signal_kfactor": {kfactor_status},
+            "dy_reshape": {dy_reshape_status},
+            # What this run was asked to produce; chunks and datasets with
+            # different settings must never be merged.
+            "syst_config": {self._syst_config},
+        }
+        if pdf_lhaid is not None:
+            # The PDF set whose members were filled (or "none"); save_hists
+            # sums the members per set.
+            output["dataset_meta"]["pdf_lhaid"] = {pdf_lhaid}
 
         nested_output = {dataset: {**output}}
 
-        # When computing sumw on-the-fly, accumulate sum(genWeight) per dataset
+        # Accumulate the unfiltered sum even when every event was rejected,
         # so the caller can normalize after all chunks are processed.
-        if self._compute_sumw and is_mc:
-            nested_output[dataset]["_sumw"] = float(ak.sum(events.genWeight))
+        if chunk_sumw is not None:
+            nested_output[dataset]["_sumw"] = chunk_sumw
 
         return nested_output
 

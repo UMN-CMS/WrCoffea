@@ -17,8 +17,11 @@ _BEHAVIOR = vector.backends.awkward.behavior
 from wrcoffea.histograms import (
     RESOLVED_HIST_SPECS,
     BOOSTED_HIST_SPECS,
+    RESOLVED_2D_HIST_SPECS,
+    BOOSTED_2D_HIST_SPECS,
     _booking_specs,
     create_hist,
+    create_hist2D,
     fill_resolved_histograms,
     fill_boosted_histograms,
 )
@@ -30,6 +33,26 @@ def _vec_array(pts, etas, phis, masses, extra_fields=None):
     if extra_fields:
         fields.update(extra_fields)
     return ak.zip(fields, with_name="Momentum4D", behavior=_BEHAVIOR)
+
+
+def _make_test_output():
+    """Book histograms the same way analyzer._make_output does.
+
+    1D hists come from _booking_specs(); 2D hists are booked via create_hist2D.
+    Note: analyzer._make_output books only RESOLVED_2D_HIST_SPECS -- the boosted
+    2D table currently piggybacks on that booking because its histogram key and
+    axis definitions coincide with a resolved 2D spec. We book both tables here
+    and pin the coincidence in TestBookingFillingConsistency.
+    """
+    output = {
+        name: create_hist(name, bins, label)
+        for name, (bins, label) in _booking_specs().items()
+    }
+    for hist_key, xinfo, yinfo, _ in (*RESOLVED_2D_HIST_SPECS, *BOOSTED_2D_HIST_SPECS):
+        xname, xbins, xlabel = xinfo
+        yname, ybins, ylabel = yinfo
+        output[hist_key] = create_hist2D(xname, xbins, xlabel, yname, ybins, ylabel)
+    return output
 
 
 class TestBookingSpecs:
@@ -77,8 +100,7 @@ class TestFillResolvedHistograms:
     def setup(self):
         """Build mock objects for a 3-event chunk with 2 leptons and 2 jets each."""
         n = 3
-        specs = _booking_specs()
-        output = {name: create_hist(name, bins, label) for name, (bins, label) in specs.items()}
+        output = _make_test_output()
 
         leptons = _vec_array(
             pts=[[200.0, 100.0], [150.0, 80.0], [300.0, 60.0]],
@@ -122,7 +144,7 @@ class TestFillResolvedHistograms:
         fill_resolved_histograms(output, "r1", partial_cut, "DYJets", jets, leptons, weights, syst_weights)
         h_partial = output["pt_leading_lepton"].sum().value
 
-        output2 = {name: create_hist(name, bins, label) for name, (bins, label) in _booking_specs().items()}
+        output2 = _make_test_output()
         fill_resolved_histograms(output2, "r1", cut, "DYJets", jets, leptons, weights, syst_weights)
         h_full = output2["pt_leading_lepton"].sum().value
 
@@ -135,8 +157,7 @@ class TestFillBoostedHistograms:
     @pytest.fixture
     def setup(self):
         n = 3
-        specs = _booking_specs()
-        output = {name: create_hist(name, bins, label) for name, (bins, label) in specs.items()}
+        output = _make_test_output()
 
         leptons = _vec_array(
             pts=[200.0, 150.0, 300.0],
@@ -150,7 +171,7 @@ class TestFillBoostedHistograms:
             etas=[0.3, 0.8, 1.0],
             phis=[3.0, 3.5, 3.2],
             masses=[80.0, 90.0, 85.0],
-            extra_fields={"lsf3": [0.9, 0.85, 0.95]},
+            extra_fields={"lsf3": [0.9, 0.85, 0.95], "msoftdrop": [80.0, 80.0, 80.0]},
         )
 
         loose_leptons = _vec_array(
@@ -195,8 +216,7 @@ class TestResolvedHistogramValues:
 
     def test_mass_dilepton_calculation(self):
         """Test that mass_dilepton histogram contains correct invariant masses."""
-        specs = _booking_specs()
-        output = {name: create_hist(name, bins, label) for name, (bins, label) in specs.items()}
+        output = _make_test_output()
 
         # Create leptons with known kinematics
         leptons = _vec_array(
@@ -237,8 +257,7 @@ class TestResolvedHistogramValues:
 
     def test_pt_leading_lepton_sorting(self):
         """Test that pt_leading_lepton uses the highest pT lepton."""
-        specs = _booking_specs()
-        output = {name: create_hist(name, bins, label) for name, (bins, label) in specs.items()}
+        output = _make_test_output()
 
         # Create leptons where second has higher pT (should be sorted)
         leptons = _vec_array(
@@ -268,8 +287,7 @@ class TestResolvedHistogramValues:
 
     def test_mass_fourobject_calculation(self):
         """Test that mass_fourobject = (l1 + l2 + j1 + j2).mass."""
-        specs = _booking_specs()
-        output = {name: create_hist(name, bins, label) for name, (bins, label) in specs.items()}
+        output = _make_test_output()
 
         # Create simple kinematics for easy validation
         leptons = _vec_array(
@@ -300,8 +318,7 @@ class TestResolvedHistogramValues:
 
     def test_empty_cut_produces_empty_histograms(self):
         """Test that cut=all False results in empty histograms."""
-        specs = _booking_specs()
-        output = {name: create_hist(name, bins, label) for name, (bins, label) in specs.items()}
+        output = _make_test_output()
 
         leptons = _vec_array(
             pts=[[100.0, 80.0]],
@@ -330,8 +347,7 @@ class TestResolvedHistogramValues:
 
     def test_weight_propagation_to_histograms(self):
         """Test that event weights are correctly applied to histogram bins."""
-        specs = _booking_specs()
-        output = {name: create_hist(name, bins, label) for name, (bins, label) in specs.items()}
+        output = _make_test_output()
 
         leptons = _vec_array(
             pts=[[100.0, 80.0], [120.0, 90.0]],  # 2 events
@@ -361,8 +377,7 @@ class TestResolvedHistogramValues:
 
     def test_multiple_systematics_produce_separate_bins(self):
         """Test that multiple systematic variations are stored separately."""
-        specs = _booking_specs()
-        output = {name: create_hist(name, bins, label) for name, (bins, label) in specs.items()}
+        output = _make_test_output()
 
         leptons = _vec_array(
             pts=[[100.0, 80.0]],
@@ -409,8 +424,7 @@ class TestBoostedHistogramValues:
 
     def test_mass_dilepton_boosted(self):
         """Test boosted mass_dilepton = (tight_lep + loose_lep).mass."""
-        specs = _booking_specs()
-        output = {name: create_hist(name, bins, label) for name, (bins, label) in specs.items()}
+        output = _make_test_output()
 
         tight_lep = _vec_array(
             pts=[150.0],  # Single event, per-event objects (not jagged)
@@ -424,7 +438,7 @@ class TestBoostedHistogramValues:
             etas=[1.0],
             phis=[3.0],
             masses=[80.0],
-            extra_fields={"lsf3": [0.9]},
+            extra_fields={"lsf3": [0.9], "msoftdrop": [80.0]},
         )
 
         loose_lep = _vec_array(
@@ -450,13 +464,12 @@ class TestBoostedHistogramValues:
 
     def test_lsf3_histogram_values(self):
         """Test that LSF_leading_AK8Jets histogram contains correct LSF values."""
-        specs = _booking_specs()
-        output = {name: create_hist(name, bins, label) for name, (bins, label) in specs.items()}
+        output = _make_test_output()
 
         tight_lep = _vec_array(pts=[150.0], etas=[0.5], phis=[0.0], masses=[0.105])
         ak8jet = _vec_array(
             pts=[500.0], etas=[1.0], phis=[3.0], masses=[80.0],
-            extra_fields={"lsf3": [0.95]},  # Known LSF value
+            extra_fields={"lsf3": [0.95], "msoftdrop": [80.0]},  # Known LSF value
         )
         loose_lep = _vec_array(
             pts=[80.0], etas=[-0.5], phis=[1.0], masses=[0.105],
@@ -482,14 +495,13 @@ class TestBoostedHistogramValues:
         When dR < 0.8: mass = (tight_lep + AK8).mass
         When dR >= 0.8: mass = (tight_lep + AK8 + loose_lep).mass
         """
-        specs = _booking_specs()
-        output = {name: create_hist(name, bins, label) for name, (bins, label) in specs.items()}
+        output = _make_test_output()
 
         # Event 1: dR < 0.8 (loose lep close to AK8)
         tight_lep_1 = _vec_array(pts=[150.0], etas=[0.0], phis=[0.0], masses=[0.105])
         ak8jet_1 = _vec_array(
             pts=[500.0], etas=[1.0], phis=[1.0], masses=[80.0],
-            extra_fields={"lsf3": [0.9]},
+            extra_fields={"lsf3": [0.9], "msoftdrop": [80.0]},
         )
         loose_lep_1 = _vec_array(
             pts=[80.0], etas=[1.05], phis=[1.05], masses=[0.105],  # Close to AK8
@@ -511,8 +523,7 @@ class TestBoostedHistogramValues:
 
     def test_boosted_multiple_events_different_weights(self):
         """Test that boosted histograms correctly handle multiple events with different weights."""
-        specs = _booking_specs()
-        output = {name: create_hist(name, bins, label) for name, (bins, label) in specs.items()}
+        output = _make_test_output()
 
         tight_lep = _vec_array(
             pts=[150.0, 200.0, 120.0],  # 3 events
@@ -526,7 +537,7 @@ class TestBoostedHistogramValues:
             etas=[1.0, 1.2, 0.9],
             phis=[3.0, 3.2, 2.8],
             masses=[80.0, 85.0, 75.0],
-            extra_fields={"lsf3": [0.9, 0.92, 0.88]},
+            extra_fields={"lsf3": [0.9, 0.92, 0.88], "msoftdrop": [80.0, 80.0, 80.0]},
         )
 
         loose_lep = _vec_array(
@@ -552,8 +563,7 @@ class TestBoostedHistogramValues:
 
     def test_boosted_partial_cut(self):
         """Test that partial event selection works correctly for boosted."""
-        specs = _booking_specs()
-        output = {name: create_hist(name, bins, label) for name, (bins, label) in specs.items()}
+        output = _make_test_output()
 
         tight_lep = _vec_array(
             pts=[150.0, 200.0, 120.0],
@@ -567,7 +577,7 @@ class TestBoostedHistogramValues:
             etas=[1.0, 1.2, 0.9],
             phis=[3.0, 3.2, 2.8],
             masses=[80.0, 85.0, 75.0],
-            extra_fields={"lsf3": [0.9, 0.92, 0.88]},
+            extra_fields={"lsf3": [0.9, 0.92, 0.88], "msoftdrop": [80.0, 80.0, 80.0]},
         )
 
         loose_lep = _vec_array(
@@ -590,3 +600,207 @@ class TestBoostedHistogramValues:
         h = output["pt_leading_lepton"]
         h_proj = h[{"process": "DYJets", "region": "sr", "syst": "Nominal"}]
         assert h_proj.sum().value == pytest.approx(2.0, rel=1e-5)
+
+
+# ---------------------------------------------------------------------------
+# Booking / Filling Consistency Tests
+# ---------------------------------------------------------------------------
+
+
+class _RecordingOutput(dict):
+    """Dict that records every histogram key the fill functions look up."""
+
+    def __init__(self, base):
+        super().__init__(base)
+        self.accessed = set()
+
+    def __getitem__(self, key):
+        self.accessed.add(key)
+        return super().__getitem__(key)
+
+
+class TestBookingFillingConsistency:
+    """Guard against booking/filling divergence.
+
+    analyzer._make_output books 1D hists from _booking_specs() and 2D hists
+    from RESOLVED_2D_HIST_SPECS only. The boosted 2D table currently relies on
+    its histogram key/axes coinciding with a resolved 2D spec to be booked at
+    all. These tests pin that every name the fill functions touch exists in
+    the union of _booking_specs() + the 2D spec tables, so a new spec that is
+    filled but never booked fails here instead of KeyError-ing in production.
+    """
+
+    @staticmethod
+    def _booked_names():
+        names = set(_booking_specs())
+        names.update(key for key, *_ in RESOLVED_2D_HIST_SPECS)
+        names.update(key for key, *_ in BOOSTED_2D_HIST_SPECS)
+        return names
+
+    def test_resolved_fill_names_are_all_booked(self):
+        output = _RecordingOutput(_make_test_output())
+        leptons = _vec_array(
+            pts=[[100.0, 80.0]], etas=[[0.0, 0.0]],
+            phis=[[0.0, 1.0]], masses=[[0.105, 0.105]],
+        )
+        jets = _vec_array(
+            pts=[[150.0, 100.0]], etas=[[1.0, -1.0]],
+            phis=[[2.0, 3.0]], masses=[[10.0, 10.0]],
+        )
+        weights = Weights(1)
+        weights.add("test", np.ones(1))
+        syst_weights = {"Nominal": weights.weight()}
+        cut = np.array([True])
+
+        fill_resolved_histograms(output, "sr", cut, "DYJets", jets, leptons, weights, syst_weights)
+
+        expected = {name for name, *_ in RESOLVED_HIST_SPECS}
+        expected |= {key for key, *_ in RESOLVED_2D_HIST_SPECS}
+        assert output.accessed == expected
+        assert output.accessed <= self._booked_names()
+
+    def test_boosted_fill_names_are_all_booked(self):
+        output = _RecordingOutput(_make_test_output())
+        tight_lep = _vec_array(pts=[150.0], etas=[0.5], phis=[0.0], masses=[0.105])
+        ak8jet = _vec_array(
+            pts=[500.0], etas=[1.0], phis=[3.0], masses=[80.0],
+            extra_fields={"lsf3": [0.9], "msoftdrop": [80.0]},
+        )
+        loose_lep = _vec_array(
+            pts=[80.0], etas=[-0.5], phis=[1.0], masses=[0.105],
+            extra_fields={"pdgId": [13]},
+        )
+        weights = Weights(1)
+        weights.add("test", np.ones(1))
+        syst_weights = {"Nominal": weights.weight()}
+        cut = np.array([True])
+
+        fill_boosted_histograms(output, "wr_mumu_boosted_sr", cut, "DYJets",
+                                tight_lep, ak8jet, loose_lep, weights, syst_weights)
+
+        expected = {name for name, *_ in BOOSTED_HIST_SPECS}
+        expected |= {key for key, *_ in BOOSTED_2D_HIST_SPECS}
+        assert output.accessed == expected
+        assert output.accessed <= self._booked_names()
+
+    def test_boosted_2d_specs_are_covered_by_resolved_booking(self):
+        # analyzer._make_output books only RESOLVED_2D_HIST_SPECS, so every
+        # boosted 2D spec must reuse a resolved 2D key with identical axis
+        # names and binning -- otherwise the analyzer would KeyError (or fill
+        # with mismatched axes) at runtime.
+        resolved_2d = {key: (xinfo, yinfo) for key, xinfo, yinfo, _ in RESOLVED_2D_HIST_SPECS}
+        for key, xinfo, yinfo, _ in BOOSTED_2D_HIST_SPECS:
+            assert key in resolved_2d, (
+                f"Boosted 2D hist '{key}' is not booked by analyzer._make_output "
+                "(which only books RESOLVED_2D_HIST_SPECS)"
+            )
+            rxinfo, ryinfo = resolved_2d[key]
+            # Axis name and binning must match; labels may differ.
+            assert (xinfo[0], xinfo[1]) == (rxinfo[0], rxinfo[1])
+            assert (yinfo[0], yinfo[1]) == (ryinfo[0], ryinfo[1])
+
+
+# ---------------------------------------------------------------------------
+# Axis ranges (2026-10-14: LSF3 from -1, phi over +-pi, fit masses to 12 TeV, pT to 5 TeV)
+# ---------------------------------------------------------------------------
+
+def _booked(name):
+    bins, label = _booking_specs()[name]
+    return create_hist(name, bins, label)
+
+
+class TestHistogramRanges:
+    def test_lsf3_keeps_minus_one_and_puts_075_on_an_edge(self):
+        h = _booked("LSF_leading_AK8Jets")
+        edges = h.axes["LSF_leading_AK8Jets"].edges
+        assert edges[0] <= -1.0 and np.isclose(edges, 0.75).any()
+        h.fill(process="p", region="r", syst="Nominal", LSF_leading_AK8Jets=[-1.0, 1.9], weight=[1.0, 1.0])
+        # NanoAOD's -1 (no lepton in the jet) and a value above 1.1 are both inside the axis.
+        assert h[{"process": "p", "region": "r", "syst": "Nominal"}].values().sum() == pytest.approx(2.0)
+
+    @pytest.mark.parametrize("name", [n for n, *_ in RESOLVED_HIST_SPECS + BOOSTED_HIST_SPECS if n.startswith("phi_")])
+    def test_phi_axes_span_exactly_pi(self, name):
+        edges = _booked(name).axes[name].edges
+        assert edges[0] == pytest.approx(-np.pi) and edges[-1] == pytest.approx(np.pi)
+
+    def test_eta_phi_maps_span_exactly_pi(self):
+        for _key, _x, (yname, ybins, _ylabel), _expr in RESOLVED_2D_HIST_SPECS + BOOSTED_2D_HIST_SPECS:
+            assert yname == "phi" and ybins[1] == pytest.approx(-np.pi) and ybins[2] == pytest.approx(np.pi)
+
+    def test_dphi_starts_at_the_boosted_requirement(self):
+        edges = _booked("dPhi_leading_tightlepton_AK8Jet").axes["dPhi_leading_tightlepton_AK8Jet"].edges
+        assert edges[0] == pytest.approx(2.0) and edges[-1] == pytest.approx(np.pi)
+
+    @pytest.mark.parametrize("name", ["mass_fourobject", "mass_twoobject"])
+    def test_fit_masses_reach_12_tev_with_800_on_an_edge(self, name):
+        edges = _booked(name).axes[name].edges
+        assert edges[-1] >= 12000.0 and np.isclose(edges, 800.0).any()
+
+    @pytest.mark.parametrize("name", ["pt_leading_lepton", "pt_subleading_lepton", "pt_leading_jet",
+                                      "pt_subleading_jet", "pt_dilepton", "pt_leading_AK8Jets"])
+    def test_pt_axes_reach_5_tev(self, name):
+        assert _booked(name).axes[name].edges[-1] >= 5000.0
+
+    def test_names_shared_by_both_topologies_have_one_binning(self):
+        """The booking keeps one histogram per name (the boosted spec wins), so a name used by both
+        topologies must have the same axis in both."""
+        resolved = {n: b for n, b, *_ in RESOLVED_HIST_SPECS}
+        for name, bins, *_ in BOOSTED_HIST_SPECS:
+            if name in resolved:
+                assert resolved[name] == bins, name
+
+
+# ---------------------------------------------------------------------------
+# New histograms: N(PV) (event level), AK8 m_SD, dR(loose lepton, AK8), N(AK4)
+# ---------------------------------------------------------------------------
+
+class TestEventLevelHistograms:
+    def _resolved(self):
+        leptons = _vec_array(pts=[[200.0, 100.0]] * 3, etas=[[0.5, -0.5]] * 3, phis=[[0.0, 1.0]] * 3,
+                             masses=[[0.105, 0.105]] * 3)
+        jets = _vec_array(pts=[[150.0, 80.0, 50.0]] * 3, etas=[[0.3, -0.3, 1.0]] * 3,
+                          phis=[[2.0, 3.0, -1.0]] * 3, masses=[[10.0, 10.0, 5.0]] * 3)
+        weights = Weights(3)
+        weights.add("test", np.array([1.0, 2.0, 3.0]))
+        return leptons, jets, weights, {"Nominal": weights.weight()}
+
+    def test_npv_good_filled_with_the_region_weights(self):
+        output = _make_test_output()
+        leptons, jets, weights, syst = self._resolved()
+        cut = np.array([True, False, True])
+        fill_resolved_histograms(output, "r", cut, "DYJets", jets, leptons, weights, syst,
+                                 event_values={"npv_good": np.array([10.0, 20.0, 30.0])})
+        h = output["npv_good"][{"process": "DYJets", "region": "r", "syst": "Nominal"}]
+        assert h.values().sum() == pytest.approx(4.0)
+        assert h[hist_mod.loc(10.0)].value == pytest.approx(1.0)
+        assert h[hist_mod.loc(30.0)].value == pytest.approx(3.0)
+
+    def test_npv_good_left_empty_without_event_values(self):
+        output = _make_test_output()
+        leptons, jets, weights, syst = self._resolved()
+        fill_resolved_histograms(output, "r", np.ones(3, dtype=bool), "DYJets", jets, leptons, weights, syst)
+        assert output["npv_good"].sum().value == 0.0
+
+    def test_n_ak4_jets_counts_every_selected_jet(self):
+        output = _make_test_output()
+        leptons, jets, weights, syst = self._resolved()
+        fill_resolved_histograms(output, "r", np.ones(3, dtype=bool), "DYJets", jets, leptons, weights, syst)
+        h = output["n_ak4_jets"][{"process": "DYJets", "region": "r", "syst": "Nominal"}]
+        assert h[hist_mod.loc(3)].value == pytest.approx(6.0)
+
+    def test_boosted_msd_dr_and_npv(self):
+        output = _make_test_output()
+        lep = _vec_array(pts=[150.0], etas=[0.5], phis=[0.0], masses=[0.105])
+        ak8 = _vec_array(pts=[500.0], etas=[0.0], phis=[3.0], masses=[80.0],
+                         extra_fields={"lsf3": [-1.0], "msoftdrop": [92.0]})
+        loose = _vec_array(pts=[80.0], etas=[0.0], phis=[2.5], masses=[0.105], extra_fields={"pdgId": [13]})
+        weights = Weights(1)
+        weights.add("test", np.array([2.0]))
+        fill_boosted_histograms(output, "wr_mumu_boosted_dy_cr", np.array([True]), "DYJets", lep, ak8, loose,
+                                weights, {"Nominal": weights.weight()}, event_values={"npv_good": np.array([42.0])})
+        sel = {"process": "DYJets", "region": "wr_mumu_boosted_dy_cr", "syst": "Nominal"}
+        assert output["msd_leading_AK8Jets"][sel][hist_mod.loc(92.0)].value == pytest.approx(2.0)
+        assert output["dR_loose_lepton_AK8Jet"][sel][hist_mod.loc(0.5)].value == pytest.approx(2.0)
+        assert output["npv_good"][sel][hist_mod.loc(42.0)].value == pytest.approx(2.0)
+        # A jet without a lepton (LSF3 = -1) is inside the LSF axis.
+        assert output["LSF_leading_AK8Jets"][sel][hist_mod.loc(-1.0)].value == pytest.approx(2.0)

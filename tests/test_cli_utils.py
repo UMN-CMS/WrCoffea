@@ -1,6 +1,7 @@
 """Tests for wrcoffea.cli_utils — mass normalization, filtering, fileset path building."""
 
 import pytest
+from pathlib import Path
 
 from wrcoffea.cli_utils import (
     normalize_mass_point,
@@ -150,7 +151,7 @@ class TestListHelpers:
 class TestBuildFilesetPath:
     def test_mc_path(self):
         path = build_fileset_path(era="RunIII2024Summer24", sample="DYJets", unskimmed=False, dy=None)
-        assert path.name == "RunIII2024Summer24_mc_dy_lo_inc_fileset.json"
+        assert path.name == "RunIII2024Summer24_mc_dy_lo_ht_fileset.json"
         assert "Run3/2024/RunIII2024Summer24" in str(path)
         assert "skimmed" in path.parts
 
@@ -172,7 +173,7 @@ class TestBuildFilesetPath:
 
     def test_unskimmed_mc_path(self):
         path = build_fileset_path(era="RunIII2024Summer24", sample="DYJets", unskimmed=True, dy=None)
-        assert path.name == "RunIII2024Summer24_mc_dy_lo_inc_fileset.json"
+        assert path.name == "RunIII2024Summer24_mc_dy_lo_ht_fileset.json"
         assert "unskimmed" in path.parts
 
     def test_unskimmed_data_path(self):
@@ -197,15 +198,15 @@ class TestBuildFilesetPath:
 
     def test_non_dy_mc_uses_era_default(self):
         path = build_fileset_path(era="RunIII2024Summer24", sample="tt_tW", unskimmed=False, dy=None)
-        assert path.name == "RunIII2024Summer24_mc_dy_lo_inc_fileset.json"
+        assert path.name == "RunIII2024Summer24_mc_dy_lo_ht_fileset.json"
 
     def test_TTbar_subgroup_uses_parent_fileset(self):
         path = build_fileset_path(era="RunIII2024Summer24", sample="TTbar", unskimmed=False, dy=None)
-        assert path.name == "RunIII2024Summer24_mc_dy_lo_inc_fileset.json"
+        assert path.name == "RunIII2024Summer24_mc_dy_lo_ht_fileset.json"
 
     def test_tW_subgroup_uses_parent_fileset(self):
         path = build_fileset_path(era="RunIII2024Summer24", sample="tW", unskimmed=False, dy=None)
-        assert path.name == "RunIII2024Summer24_mc_dy_lo_inc_fileset.json"
+        assert path.name == "RunIII2024Summer24_mc_dy_lo_ht_fileset.json"
 
     def test_ul18_default_mc_tag(self):
         path = build_fileset_path(era="RunIISummer20UL18", sample="DYJets", unskimmed=False, dy=None)
@@ -215,11 +216,13 @@ class TestBuildFilesetPath:
         path = build_fileset_path(era="RunIISummer20UL18", sample="DYJets", unskimmed=False, dy="lo_ht")
         assert path.name == "RunIISummer20UL18_mc_dy_lo_ht_fileset.json"
 
-    def test_ul18_unskimmed_signal_falls_back_to_skimmed(self):
+    def test_ul18_unskimmed_signal_stays_unskimmed(self):
+        # The old UL18 Signal unskimmed->skimmed fallback was removed:
+        # build_fileset_path now honors the unskimmed flag for every era/sample.
         path = build_fileset_path(era="RunIISummer20UL18", sample="Signal", unskimmed=True, dy=None)
         assert path.name == "RunIISummer20UL18_signal_fileset.json"
-        assert "skimmed" in path.parts
-        assert "unskimmed" not in path.parts
+        assert "unskimmed" in path.parts
+        assert path.parts[-2] == "unskimmed"
 
     def test_2024_unskimmed_signal_stays_unskimmed(self):
         path = build_fileset_path(era="RunIII2024Summer24", sample="Signal", unskimmed=True, dy=None)
@@ -230,3 +233,104 @@ class TestBuildFilesetPath:
         path = build_fileset_path(era="RunIISummer20UL18", sample="DYJets", unskimmed=True, dy=None)
         assert path.name == "RunIISummer20UL18_mc_dy_lo_ht_fileset.json"
         assert "unskimmed" in path.parts
+
+
+# ---------------------------------------------------------------------------
+# select_signal_points (run_analysis --signal-points / --mwr-range)
+# ---------------------------------------------------------------------------
+
+class TestSelectSignalPoints:
+    ERA = "RunIII2024Summer24"
+
+    def _csv_points(self):
+        from pathlib import Path
+        from wrcoffea.cli_utils import load_masses_from_csv
+        return load_masses_from_csv(Path(f"data/signal_points/{self.ERA}_mass_points.csv"))
+
+    def test_default_is_every_csv_point_and_grid_the_nine(self):
+        from wrcoffea.cli_utils import select_signal_grid_points, select_signal_points
+        assert select_signal_points(self.ERA) == self._csv_points()
+        grid = select_signal_points(self.ERA, ["grid"])
+        assert grid == select_signal_grid_points(self.ERA) and len(grid) == 9
+        assert set(grid) < set(self._csv_points())
+        with pytest.raises(ValueError, match="grid"):
+            select_signal_points(self.ERA, ["default"])     # the old name of the grid
+
+    def test_all_is_every_csv_point(self):
+        from wrcoffea.cli_utils import select_signal_points
+        assert select_signal_points(self.ERA, ["all"]) == self._csv_points()
+
+    def test_mwr_range_filters_on_wr(self):
+        from wrcoffea.cli_utils import select_signal_points
+        pts = select_signal_points(self.ERA, ["all"], [2000, 4000])
+        wrs = [int(p.split("_")[0][2:]) for p in pts]
+        assert pts and all(2000 <= wr <= 4000 for wr in wrs)
+        assert len(pts) == sum(1 for p in self._csv_points() if 2000 <= int(p.split("_")[0][2:]) <= 4000)
+
+    def test_explicit_points_are_normalized_and_deduplicated(self):
+        from wrcoffea.cli_utils import select_signal_points
+        tag = self._csv_points()[0]
+        wr, n = tag[2:].split("_N")
+        assert select_signal_points(self.ERA, [tag, f"MWR{wr}_MN{n}"]) == [tag]
+
+    def test_unknown_point_raises(self):
+        from wrcoffea.cli_utils import select_signal_points
+        with pytest.raises(ValueError, match="not in"):
+            select_signal_points(self.ERA, ["WR123_N45"])
+
+    def test_empty_selection_raises(self):
+        from wrcoffea.cli_utils import select_signal_points
+        with pytest.raises(ValueError, match="No signal points selected"):
+            select_signal_points(self.ERA, ["all"], [0, 1])
+
+    def test_keywords_cannot_be_mixed_with_points(self):
+        from wrcoffea.cli_utils import select_signal_points
+        with pytest.raises(ValueError, match="cannot be combined"):
+            select_signal_points(self.ERA, ["all", self._csv_points()[0]])
+
+
+@pytest.mark.parametrize("era", ["RunIISummer20UL18", "RunIISummer20UL17", "RunIISummer20UL16", "RunIISummer20UL16APV"])
+def test_ul_signal_points_select_the_official_samples(era):
+    """The UL eras run the official UL samples: every point of the era's CSV selects its e and mu sample from the
+    default fileset, and no pre-legacy scan model is in it (those live in <era>_signal_scan_fileset.json).
+    Eras whose skims_v2 signal fileset is not installed yet are skipped."""
+    import json
+    from pathlib import Path
+    from wrcoffea.cli_utils import build_fileset_path, filter_by_process, load_masses_from_csv
+    path = build_fileset_path(era=era, sample="Signal", unskimmed=False, dy=None)
+    if not path.exists() or not Path(f"data/signal_points/{era}_mass_points.csv").exists():
+        pytest.skip(f"{era}: signal fileset or mass-point CSV not installed yet")
+    fileset = json.loads(path.read_text())
+    points = load_masses_from_csv(Path(f"data/signal_points/{era}_mass_points.csv"))
+    assert 2 * len(points) == len(fileset)
+    for mass in points:
+        selected = filter_by_process(fileset, "Signal", mass=mass)
+        flavours = sorted(d["metadata"]["sample"].split("_")[0] for d in selected.values())
+        assert flavours == ["WRtoNEltoElElJJ", "WRtoNMutoMuMuJJ"], mass
+    assert not any(d["metadata"].get("scan_source") for d in fileset.values())
+
+
+class TestMassPointsOnlyForSignalRuns:
+    """The mass-point CSV is read only when Signal is involved (a data-only era has none)."""
+
+    def test_needs_mass_points(self):
+        from wrcoffea.cli_utils import needs_mass_points
+        assert needs_mass_points("Signal") and needs_mass_points("signal") and needs_mass_points("mc") and needs_mass_points("all")
+        assert not any(needs_mass_points(s) for s in ("EGamma", "Muon", "DYJets", "tt_tW", "Nonprompt", "Other", "data", "bkg"))
+
+    def test_data_only_era_reads_its_mc_alias_csv(self):
+        """2025 has no CSV of its own: data runs read none, a signal run reads the 2024 one (mc_alias)."""
+        from wrcoffea.cli_utils import mass_choices_for, mass_points_csv
+        assert not Path("data/signal_points/RunIII2025Summer25_mass_points.csv").exists()
+        assert mass_points_csv("RunIII2025Summer25") == Path("data/signal_points/RunIII2024Summer24_mass_points.csv")
+        assert mass_points_csv("RunIII2024Summer24") == Path("data/signal_points/RunIII2024Summer24_mass_points.csv")
+        assert mass_choices_for("RunIII2025Summer25", "EGamma") == []
+        assert mass_choices_for("RunIII2025Summer25", "data") == []
+        points = mass_choices_for("RunIII2025Summer25", "Signal")
+        assert points and points == mass_choices_for("RunIII2024Summer24", "Signal")
+
+    def test_signal_run_reads_the_csv(self):
+        from wrcoffea.cli_utils import mass_choices_for
+        points = mass_choices_for("RunIII2024Summer24", "Signal")
+        assert "WR4000_N2100" in points
+        assert mass_choices_for("RunIII2024Summer24", "all") == points

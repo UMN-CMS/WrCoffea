@@ -8,11 +8,7 @@ AN-19-083_temp.pdf
 
 data/xsec
 data/skims
-data/reweights
 test/
-scripts/setup/skims/tmp/
-scripts/.check_era_state_*.json
-scripts/resubmit_failed_*.sh
 
 *~
 __pycache__
@@ -28,11 +24,11 @@ __pycache__
 *.log
 myscript.sh
 nano_files*.txt
-.claude/
 .env/
 .local/
 .bashrc
 .condor_config
+condor_scheduler.json
 .sites_map.json
 *.nfs*
 WR_Plotter/
@@ -44,3 +40,6 @@ coffea_env
 .cmslpc-local-conf
 bootstrap.sh
 shell
+
+# CMS-internal reference copy of the Muon POG recommendations page
+/corrections.md

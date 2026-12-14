@@ -557,6 +557,48 @@ class TestResolvedSelections:
         assert ak.to_numpy(selections.all("two_id_electrons"))[0] == False, \
             "Only 1 electron passes ID, should fail two_id_electrons"
 
+    def test_id_row_needs_pt_eta_and_id_together(self, analyzer):
+        """An electron passing the ID but not pT/eta does not count in the ID row."""
+        tight_leptons = _make_leptons(
+            pts=[[65.0, 55.0]],
+            etas=[[0.0, 0.0]],
+            phis=[[0.0, 3.14159]],
+            masses=[[0.0, 0.0]],
+            charges=[[1, -1]],
+            flavors=[["electron", "electron"]],
+        )
+        ak4_jets = _make_jets(
+            pts=[[200.0, 150.0]],
+            etas=[[2.0, -2.0]],
+            phis=[[1.5, -1.5]],
+            masses=[[10.0, 10.0]],
+        )
+        triggers = _default_triggers()
+
+        # Only 1 electron passes ID (should fail two_id_electrons)
+        lepton_masks = {
+            "ele_pteta": ak.Array([[True, False]]),
+            "mu_pteta":  ak.Array([[]]),
+            "ele_id":    ak.Array([[True, True]]),   # both pass ID, only 1 passes pT/eta
+            "mu_id":     ak.Array([[]]),
+        }
+        jet_masks = {
+            "ak4_pteta": ak.Array([[True, True]]),
+            "ak4_id":    ak.Array([[True, True]]),
+        }
+
+        selections = analyzer.resolved_selections(
+            tight_leptons, ak4_jets,
+            lepton_masks=lepton_masks,
+            jet_masks=jet_masks,
+            triggers=triggers,
+        )
+
+        # Since 2026-10-12 the ID row counts electrons passing pT/eta and the ID together (tight electrons).
+        assert ak.to_numpy(selections.all("two_pteta_electrons"))[0] == False
+        assert ak.to_numpy(selections.all("two_id_electrons"))[0] == False, \
+            "Two electrons pass the ID but only one also passes pT/eta: the ID row must fail"
+
     def test_jet_mask_propagation(self, analyzer):
         """Test that jet masks are properly counted and stored."""
         tight_leptons = _make_leptons(
@@ -592,6 +634,45 @@ class TestResolvedSelections:
         assert ak.to_numpy(selections.all("min_two_ak4_jets_pteta"))[0] == True
         assert ak.to_numpy(selections.all("min_two_ak4_jets_id"))[0] == False, \
             "Only 1 jet passes ID, should fail min_two_ak4_jets_id"
+
+    def test_jet_id_row_needs_pt_eta_and_id_together(self, analyzer):
+        """Since 2026-10-14 the jet ID row counts jets passing pT/eta and the ID together: two jets passing
+        pT/eta and two passing the ID, but only one passing both, fail it."""
+        tight_leptons = _make_leptons(
+            pts=[[65.0, 55.0]], etas=[[0.0, 0.0]], phis=[[0.0, 3.14159]], masses=[[0.0, 0.0]],
+            charges=[[1, -1]], flavors=[["electron", "electron"]],
+        )
+        ak4_jets = _make_jets(pts=[[200.0, 150.0]], etas=[[2.0, -2.0]], phis=[[1.5, -1.5]], masses=[[10.0, 10.0]])
+        lepton_masks, _ = _ee_masks()
+        jet_masks = {
+            "ak4_pteta": ak.Array([[True, True, False]]),
+            "ak4_id":    ak.Array([[False, True, True]]),
+        }
+        selections = analyzer.resolved_selections(
+            tight_leptons, ak4_jets, lepton_masks=lepton_masks, jet_masks=jet_masks, triggers=_default_triggers(),
+        )
+        assert ak.to_numpy(selections.all("min_two_ak4_jets_pteta"))[0]
+        assert not ak.to_numpy(selections.all("min_two_ak4_jets_id"))[0]
+
+    def test_extra_tight_veto_without_a_candidate(self, analyzer):
+        """An event without the sub-leading candidate is vetoed only for a real extra tight lepton (before
+        2026-10-14 every such event failed the veto, which took the candidate row's losses)."""
+        from coffea.nanoevents.methods import candidate  # noqa: F401  (registers the candidate behaviour)
+
+        def objects(pts, etas, phis, **extra):
+            fields = {"pt": ak.Array(pts), "eta": ak.Array(etas), "phi": ak.Array(phis),
+                      "mass": ak.zeros_like(ak.Array(pts)), "charge": ak.zeros_like(ak.Array(pts))}
+            fields.update({k: ak.Array(v) for k, v in extra.items()})
+            return ak.zip(fields, with_name="PtEtaPhiMCandidate")
+
+        tight = ak.firsts(objects([[300.0], [300.0]], [[0.0], [0.0]], [[0.0], [0.0]]))
+        none = ak.firsts(objects([[1.0], [1.0]], [[0.0], [0.0]], [[0.0], [0.0]])[:, :0])   # no candidate in either event
+        # event 0: only the tight muon itself; event 1: plus an isolated tight muon far away
+        muons = objects([[300.0], [300.0, 120.0]], [[0.0], [0.0, 1.5]], [[0.0], [0.0, 2.5]],
+                        tkRelIso=[[0.01], [0.01, 0.02]])
+        electrons = objects([[50.0], [50.0]], [[0.0], [0.0]], [[0.0], [0.0]], cutBased_HEEP=[[False], [False]])[:, :0]
+        ok = analyzer._no_extra_tight_leptons(muons, electrons, tight, none)
+        assert ok.tolist() == [True, False]
 
     # ----- return type test ------------------------------------------------
 
@@ -779,3 +860,34 @@ class TestEdgeCases:
 
         with pytest.raises(ValueError, match="lepton_masks and jet_masks"):
             analyzer.resolved_selections(tight_leptons, ak4_jets)
+
+
+class TestDyCrSplitSelections:
+    """The CR1 / CR2 m(ll) selections exist only for the dy-cr-split study and split 60-150 at 100 GeV."""
+
+    def _resolved(self, proc, target_pt):
+        n = len(target_pt)
+        tight = _make_leptons([[float(p), float(p)] for p in target_pt], [[0.0, 0.0]] * n,
+                              [[0.0, 3.14159]] * n, [[0.0, 0.0]] * n, [[1, -1]] * n,
+                              [["electron", "electron"]] * n)
+        jets = _make_jets([[200.0, 150.0]] * n, [[2.0, -2.0]] * n, [[1.5, -1.5]] * n, [[10.0, 10.0]] * n)
+        lep_masks, jet_masks = _ee_masks(n_events=n)
+        return tight, proc.resolved_selections(tight, jets, lepton_masks=lep_masks, jet_masks=jet_masks,
+                                               triggers=_default_triggers(n))
+
+    def test_absent_without_the_study(self, analyzer):
+        _, sel = self._resolved(analyzer, [45, 60])
+        assert "mll_60_100" not in sel.names and "mll_100_150" not in sel.names
+
+    def test_partition_of_the_dy_window(self):
+        from wrcoffea.regions import resolve_studies
+        proc = WrAnalysis(mass_point=None, enabled_systs=[], region="both",
+                          region_variants=resolve_studies(["dy-cr-split"]))
+        tight, sel = self._resolved(proc, [25, 35, 45, 49.9, 50.1, 60, 74, 80])
+        lp = ak.pad_none(tight, 2)
+        mll = ak.to_numpy((lp[:, 0] + lp[:, 1]).mass)
+        cr1, cr2, dy = (ak.to_numpy(sel.all(n)) for n in ("mll_60_100", "mll_100_150", "60_mll_150"))
+        np.testing.assert_array_equal(cr1, (mll > 60) & (mll < 100))
+        np.testing.assert_array_equal(cr2, (mll >= 100) & (mll < 150))
+        np.testing.assert_array_equal(cr1 | cr2, dy)
+        assert not np.any(cr1 & cr2)
